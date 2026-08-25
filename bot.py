@@ -451,8 +451,8 @@ class GrizzlyBot:
             str(cap),
         )
 
-        # Balance gate: if we cannot even cover the price cap, ask the user to
-        # top up and wait, retrying automatically once enough funds arrive.
+        # Balance gate: if we cannot even cover the price cap, tell the user to
+        # top up and show the address. No auto-retry — they re-run later.
         try:
             balance = await asyncio.to_thread(self.grizzly.get_balance_float)
         except requests.RequestException as e:
@@ -460,20 +460,13 @@ class GrizzlyBot:
             await ctx.send(f"❌ balance check failed: {e}")
             return
 
-        if balance < 0:
-            self._sem.release()
-            await ctx.send("⚠️ Could not read balance; top up your account to continue.")
-            await self._cmd_topup(ctx)
-            return
         if balance < cap:
             self._sem.release()
             await ctx.send(
-                f"⚠️ Balance is `{balance:.2f}`, the requested price cap is `{cap:.2f}`. "
-                "Top up and I'll retry automatically.\\n"
-                "Use `!grizzly topup` for the address."
+                f"⚠️ Balance is `{balance:.2f}`, the requested price cap is "
+                f"`{cap:.2f}` — not enough to request a number right now."
             )
             await self._cmd_topup(ctx)
-            await self._wait_and_retry(ctx, service, country, max_price)
             return
 
         await ctx.send(
@@ -489,33 +482,6 @@ class GrizzlyBot:
             await self._post_number(acquisition)
         else:
             await self._post_error(acquisition, cap)
-
-    async def _wait_and_retry(self, ctx, service, country, max_price) -> None:
-        """After a low-balance block, poll until balance >= cap, then proceed.
-
-        The caller released the semaphore and returned control to the user. We
-        run our own polling loop on the event loop (balance check is cheap) and
-        only re-acquire a slot + re-request if the user did NOT stop the bot.
-        """
-        cap = float(max_price or self.config.max_price_default)
-        for _ in range(60):  # up to ~60s
-            if self._stop_requested:
-                return
-            await asyncio.sleep(1.0)
-            try:
-                balance = await asyncio.to_thread(self.grizzly.get_balance_float)
-            except requests.RequestException:
-                continue
-            if balance >= cap:
-                break
-        else:
-            if not self._stop_requested:
-                await ctx.send("⚠️ Balance still insufficient — run `!grizzly wx` again after topping up.")
-            return
-        if self._stop_requested:
-            return
-        # Balance restored: start the acquisition (re-enters _start_acquisition).
-        await self._start_acquisition(ctx, service, country, max_price)
 
     # -- post-back helpers -------------------------------------------------
     async def _post_number(self, acquisition) -> None:
