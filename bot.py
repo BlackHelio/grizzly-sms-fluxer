@@ -632,8 +632,8 @@ class GrizzlyBot:
             await ctx.send("❌ Could not retrieve a top-up address right now.")
             return
         await ctx.send(
-            f"💳 Top up your balance with **{coin.upper()}** on the **{network.upper()}** network:\\n"
-            f"`{address}`\\n\\n"
+            f"💳 Top up your balance with **{coin.upper()}** on the **{network.upper()}** network:\n"
+            f"`{address}`:\n\n"
             "Funds are credited automatically for amounts starting from 50 USD."
         )
 
@@ -642,7 +642,7 @@ class GrizzlyBot:
         # Initialise the stop flag before the event loop starts.
         self._stop_requested = False
         logging.basicConfig(
-            level=config.log_level,
+            level=self.config.log_level,
             format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
         )
         LOG.info("starting: default country=%s price=%s workers=%d",
