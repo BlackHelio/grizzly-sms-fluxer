@@ -1,11 +1,10 @@
 # Grizzly SMS Fluxer Bot
 #
-# Config comes from a config.json file (mounted below). Copy
-# config.example.json -> config.json, fill in the three values, then:
+# Config comes from config.json, which sits next to bot.py. In Docker the repo
+# is mounted into the container, so config.json lands beside bot.py (see the
+# mount below). Fill in the three values in config.json, then:
 #   docker compose up -d --build
 #
-# The config file is git-ignored so secrets never hit the repo.
-
 services:
   grizzly-bot:
     # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
@@ -21,8 +20,7 @@ services:
     #   - /srv/grizzly/grizzly-sms-fluxer:/repo
     volumes:
       - .:/repo
-      # Mount your config file in. config.json is git-ignored; copy
-      # config.example.json -> config.json first and fill in the three secrets.
+      # Mount config.json (which lives beside bot.py) to where bot.py reads it.
       # If you put config.json somewhere other than the repo dir, point here at
       # it, e.g. - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json
       - ./config.json:/app/config.json

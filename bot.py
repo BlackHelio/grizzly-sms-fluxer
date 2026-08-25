@@ -62,9 +62,10 @@ from fluxer import Bot, Intents
 
 LOG = logging.getLogger("grizzly-fluxer")
 
-# Where the bot looks for its config. In Docker/Portainer this is the file
-# mounted at /app/config.json (see docker-compose.yml). The path is editable.
-CONFIG_PATH = "/app/config.json"
+# Where the bot looks for its config: `config.json` sitting next to bot.py.
+# In Docker/Portainer the repo is mounted so config.json lands in /app beside
+# bot.py (see docker-compose.yml). The path is editable.
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
 # Built-in defaults. Any key omitted from the config file falls back to this,
 # so a minimal config file only needs the three required values.

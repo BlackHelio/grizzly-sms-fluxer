@@ -85,8 +85,7 @@ locally from these files — nothing is fetched from a registry.
 git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
 cd grizzly-sms-fluxer
 
-# 2. Create your config.json from the example and fill in the three real values
-cp config.example.json config.json
+# 2. Fill in the three real values in config.json (placeholder values committed)
 $EDITOR config.json
 
 # 3. Build + start (detach)
@@ -134,10 +133,11 @@ services:
 ## Config file (JSON) 📋
 
 The bot reads **all** of its config from a JSON file. In Docker/Portainer that's
-`config.json` mounted from the repo (see the `volumes:` above). Copy this block
-to `config.json`, fill in the **three required** values, and leave the rest as
-`config.example.json` has them — every other key has a sensible built-in
-default (see `Configuration` below), so you never need to touch them.
+`config.json` mounted from the repo (see the `volumes:` above). `config.json`
+is committed with placeholder values — edit it in place, fill in the
+**three required** values, and leave the rest as they are: every other key has a
+sensible built-in default (see `Configuration` below), so you never need to
+touch them.
 
 ```json
 {
@@ -148,8 +148,8 @@ default (see `Configuration` below), so you never need to touch them.
 ```
 
 A minimal file only needs the three required keys; anything you omit falls back
-to the default. Secrets live in the git-ignored `config.json` (see
-`.gitignore`), so credentials never hit the repo.
+to the default. Edit in place — the placeholder values are committed, so fill
+in real secrets before deploying.
 
 ## Deploying in Portainer 🐳
 
@@ -165,9 +165,8 @@ a directory instead of a bare stack. To deploy through it:
 1. Clone the repo (Portainer needs the actual files to build from).
 2. In the compose, set the repo `volumes:` path to your repo folder — e.g.
    `/srv/grizzly/grizzly-sms-fluxer:/repo` — where the clone lives.
-3. Copy `config.example.json` to `config.json` in that folder, paste it into
-   the compose editor (as `./config.json:/app/config.json`), and fill in the
-   three secrets.
+3. Edit `config.json` in that folder (placeholder values committed), and fill
+   in the three secrets.
 4. Deploy. It runs `docker compose up -d --build`.
 
 The **Stack base directory** field — at the top of the stack form — is where
@@ -213,11 +212,10 @@ what's checked out.)
 
 ## Quick start (bare)
 
-Prefer to run it on your host? Copy the example config, fill in the three
-values, and go.
+Prefer to run it on your host? Edit the committed `config.json` in place, fill
+in the three values, and go.
 
 ```bash
-cp config.example.json config.json
 $EDITOR config.json
 python bot.py
 ```
@@ -226,8 +224,8 @@ python bot.py
 
 Only **three** keys are needed to run the bot — the rest have sensible
 built-in defaults in the code, so you can leave them entirely alone. The
-`config.json` file lives in the repo (git-ignored), mounted into the
-container by `docker-compose.yml`.
+`config.json` file lives in the repo, mounted into the container by
+`docker-compose.yml`.
 
 | Key | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -268,7 +266,7 @@ volumes:
 ```
 
 That's the only volume — the bot is stateless, so there's nothing else to
-mount. `config.json` is git-ignored, so the secrets inside never enter the repo.
+mount.
 
 ## Notes
 
@@ -277,7 +275,7 @@ mount. `config.json` is git-ignored, so the secrets inside never enter the repo.
 - fluxer uses prefix-command matching: `command_prefix="!"` + command name
   `grizzly` matches `!grizzly`. The prefix is configurable via `grizzly_prefix`.
 - Rate-limit responsibly; Grizzly may reject over-aggressive polling.
-- Keep secrets out of git (`.gitignore` covers `config.json` and `.env`).
+- Fill in real secrets in `config.json` before deploying (placeholder values are committed).
 
 ## License
 
