@@ -95,9 +95,36 @@ docker compose down
 
 That's it — the bot runs as `grizzly-bot` and reads credentials from `.env`.
 
-> The Compose file is standard `docker build` syntax. If you don't have the
-> Compose plugin, you can build the image directly with `docker build -t
-> grizzly-sms-fluxer .` and run the container with the same env vars.
+## Deploying in Portainer 🐳
+
+Portainer stacks run this bot with two Portainer-only settings — nothing needs
+to change in `docker-compose.yml`:
+
+**1. Environment variables (secrets)** — in the stack editor, add three rows under
+the **Environment variables** section. They are injected at deploy time, never
+written to disk:
+
+| Name | Value |
+| --- | --- |
+| `GRIZZLY_API_KEY` | your Grizzly API key |
+| `FLUXER_TOKEN` | your Fluxer bot token |
+| `FLUXER_CHANNEL_ID` | the text channel for commands + results |
+
+(Optionally `GRIZZLY_PREFIX` and `LOG_LEVEL`.)
+
+**2. Where files go** — Portainer stores the stack under a **Stack base folder**.
+Pick it at the top of the stack creation form, e.g.
+
+```
+/opt/portainer/stacks/grizzly-sms-fluxer
+```
+
+That folder gets the generated compose file and any stack metadata. The bot
+writes nothing else at runtime — all output goes to stdout, so there is no data
+directory to manage inside the container.
+
+> The Compose file uses standard `docker build` syntax, so it works both as a
+> Portainer stack and with plain `docker compose up -d --build`.
 
 ## Quick start (bare)
 
