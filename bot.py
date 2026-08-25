@@ -414,21 +414,22 @@ class GrizzlyBot:
     @staticmethod
     def help_text() -> str:
         return (
-            "**Grizzly SMS Commands**\\n"
-            "- `!grizzly <service>` — request a number (e.g. `wx`)\\n"
-            "- `!grizzly <service> <country>` — request for a specific country\\n"
-            "- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)\\n"
-            "- `!grizzly status2 <activation_id>` — fetch full SMS + code (JSON v2)\\n"
-            "- `!grizzly status <activation_id>` — fetch activation status\\n"
-            "- `!grizzly setstatus <id> <status>` — -1 cancel, 1 ready, 3 wait-code,\\n"
-            "  6 complete, 8 cancel\\n"
-            "- `!grizzly balance` — show account balance\\n"
-            "- `!grizzly services` — list available services\\n"
-            "- `!grizzly countries` — list supported countries\\n"
-            "- `!grizzly prices [<service> [<country>]]` — show prices by country\\n"
-            "- `!grizzly topup` — show a USDT (Tron) top-up address\\n"
-            "- `!grizzly stop` — cancel active number requests\\n"
-            "\nExample: `!grizzly wx 62 2.0`"
+            "**Grizzly SMS Commands**\n"
+            "- `!grizzly <service>` - request a number (e.g. `wx`)\n"
+            "- `!grizzly <service> <country>` - request for a specific country\n"
+            "- `!grizzly <service> <country> <max_price>` - cap the price (e.g. `2.0`)\n"
+            "- `!grizzly status2 <activation_id>` - fetch full SMS + code (JSON v2)\n"
+            "- `!grizzly status <activation_id>` - fetch activation status\n"
+            "- `!grizzly setstatus <id> <status>` - -1 cancel, 1 ready, 3 wait-code,\n"
+            "  6 complete, 8 cancel\n"
+            "- `!grizzly balance` - show account balance\n"
+            "- `!grizzly services` - list available services\n"
+            "- `!grizzly countries` - list supported countries\n"
+            "- `!grizzly prices [<service> [<country>]]` - show prices by country\n"
+            "- `!grizzly topup` - show a USDT (Tron) top-up address\n"
+            "- `!grizzly stop` - cancel active number requests\n"
+            ""
+            "Example: `!grizzly wx 62 2.0`\n"
         )
 
     # -- acquisition -------------------------------------------------------
