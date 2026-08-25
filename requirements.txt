@@ -1,4 +1,4 @@
 # Core dependencies
-fluxerpy3>=0.1.2.1
+# PyPI package "fluxer-py"; the import name is "fluxer".
+fluxer-py>=0.4.2
 requests>=2.31.0
-aiohttp>=3.9.0

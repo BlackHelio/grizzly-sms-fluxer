@@ -2,39 +2,42 @@
 Grizzly SMS Fluxer Bot
 =======================
 
-A [Fluxer](https://fluxer.app) bot (built on the `fluxerpy3` library — the
-function/decorator-based successor to discord.py) that polls the
-[Grizzly SMS](https://grizzlysms.com) API for virtual phone numbers and
+A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
+the function/decorator-based successor to `discord.py`) that polls the
+**[Grizzly SMS](https://grizzlysms.com)** API for virtual phone numbers and
 delivers them into a Fluxer channel.
+
+The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
+
+    import fluxer
+    from fluxer import Bot, Intents
+
+This mirrors the reference Grizzly SMS stock bot
+(https://github.com/ErwannCharlier/GrizzlySmsBot) which polls the same endpoint,
+but swaps the ntfy webhook for a live Fluxer front-end.
 
 Workflow
 --------
-1. Connect to the Fluxer gateway with ``fluxerpy3.GatewayClient``.
-2. Listen for ``!grizzly`` style commands on a text channel.
+1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
+2. Register ``!grizzly`` style commands on a text channel.
 3. On ``!grizzly <service>`` (optionally ``<country> <max_price>``), open a
    Grizzly SMS "number request" and poll ``getNumber`` until Grizzly returns a
    real phone number (``ACCESS_NUMBER:<activation_id>:<phone_number>``).
 4. Post the acquired number back into the Fluxer channel.
-
-This mirrors the reference Grizzly SMS stock bot
-(https://github.com/ErwannCharlier/GrizzlySmsBot) but adds a live Fluxer
-front-end instead of an ntfy webhook.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import signal
-import threading
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Optional
 
+import fluxer
 import requests
-from requests.adapters import HTTPAdapter
-
-import fluxerpy3
-from fluxerpy3 import Intents
+from fluxer import Bot, Intents
 
 LOG = logging.getLogger("grizzly-fluxer")
 GRIZZLY_API_URL = os.environ.get(
@@ -71,22 +74,35 @@ class Config:
     grizzly_api_key: str
     fluxer_token: str
     fluxer_channel_id: str
-    grizzly_prefix: str
     grizzly_api_url: str
     poll_interval: float
     request_timeout: float
     max_request_interval: float
     workers: int
+    command_prefix: str = "!"
+    command_name: str = "grizzly"
     default_country: str = ""
     max_price_default: str = "999"
 
     @classmethod
     def from_env(cls) -> "Config":
+        # fluxer matches on command_prefix + command_name. Parse GRIZZLY_PREFIX
+        # (default "!grizzly"): leading punctuation is the prefix, the rest is
+        # the command name. Handles both "!" + "grizzly" and "prefix name" forms.
+        grizzly_prefix = os.environ.get("GRIZZLY_PREFIX", "!grizzly").strip() or "!grizzly"
+        if " " in grizzly_prefix:
+            command_prefix, command_name = grizzly_prefix.split(None, 1)
+        else:
+            stripped = grizzly_prefix.lstrip(".,;:!@#")
+            command_prefix = grizzly_prefix[: len(grizzly_prefix) - len(stripped)] or "!"
+            command_name = stripped or "grizzly"
+        command_name = command_name.strip(".,;:@") or "grizzly"
         return cls(
             grizzly_api_key=_env_required("GRIZZLY_API_KEY"),
             fluxer_token=_env_required("FLUXER_TOKEN"),
             fluxer_channel_id=_env_required("FLUXER_CHANNEL_ID"),
-            grizzly_prefix=_env_required("GRIZZLY_PREFIX"),
+            command_prefix=command_prefix,
+            command_name=command_name,
             grizzly_api_url=os.environ.get("GRIZZLY_API_URL", GRIZZLY_API_URL),
             poll_interval=_env_float("POLL_INTERVAL", 1.0),
             request_timeout=_env_float("REQUEST_TIMEOUT_SECONDS", 10.0),
@@ -109,9 +125,13 @@ class GrizzlyClient:
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "grizzly-sms-fluxer/1.0"})
+        self.service = ""
+        self.country = ""
+        self.max_price = ""
+        self.provider_ids: Optional[str] = None
 
     def set_target(self, service: str, country: str, max_price: str,
-                   provider_ids: str | None = None) -> None:
+                   provider_ids: Optional[str] = None) -> None:
         self.service = service
         self.country = country
         self.max_price = max_price
@@ -137,7 +157,7 @@ class GrizzlyClient:
         return resp.text.strip()
 
     @staticmethod
-    def parse(body: str) -> tuple[str, str] | None:
+    def parse(body: str) -> Optional[tuple[str, str]]:
         """Return ``(activation_id, phone_number)`` or ``None``."""
         parts = body.split(":", 2)
         if len(parts) == 3 and parts[0] == "ACCESS_NUMBER" and all(parts[1:]):
@@ -149,227 +169,150 @@ class GrizzlyClient:
 
 
 # ---------------------------------------------------------------------------
-# Number acquisition (threaded poller)
+# Number acquisition (async poller off the event loop)
 # ---------------------------------------------------------------------------
 @dataclass
 class Acquisition:
-    activation_id: str
-    phone_number: str
+    activation_id: str = ""
+    phone_number: str = ""
+    service: str = ""
+    country: str = ""
     poll_count: int = 0
-    error: str | None = None
+    error: Optional[str] = None
 
 
-class Acquirer(threading.Thread):
-    """Polls Grizzly in a background thread until a number is acquired."""
+async def acquire(grizzly: GrizzlyClient, config: Config,
+                  cap: float = 120.0) -> Acquisition:
+    """Poll Grizzly until a number is acquired or the timeout elapses.
 
-    def __init__(self, grizzly: GrizzlyClient, config: Config):
-        super().__init__(name="grizzly-acquirer", daemon=True)
-        self.grizzly = grizzly
-        self.config = config
-        self._stop = threading.Event()
-        self._result: Acquisition | None = None
-        self.poll_count = 0
-        self.error: str | None = None
+    Blocking HTTP runs via :func:`asyncio.to_thread` so the event loop stays
+    responsive. ``asyncio.wait_for`` imposes the hard ``cap`` and cancels the
+    underlying poll coroutine on timeout.
+    """
+    try:
+        return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=cap)
+    except asyncio.TimeoutError:
+        return Acquisition(error="timeout", service=grizzly.service,
+                           country=grizzly.country)
 
-    def run(self) -> None:
-        sleep_time = self.config.poll_interval
-        while not self._stop.is_set() and self._result is None:
-            try:
-                body = self.grizzly.fetch()
-                self.poll_count += 1
-                parsed = GrizzlyClient.parse(body)
-                if parsed:
-                    self._result = Acquisition(*parsed, poll_count=self.poll_count)
-                    LOG.info("acquired activation=%s number=%s (polls=%d)",
-                             parsed[0], parsed[1], self.poll_count)
-                    return
-                if body == "NO_NUMBERS":
-                    self.error = "no numbers available"
-                else:
-                    self.error = f"unexpected: {body[:120]}"
-            except requests.HTTPError as e:
-                self.error = f"HTTP {e.response.status_code}"
-                self._stop.wait(min(self.config.max_request_interval, 3))
-            except requests.RequestException as e:
-                self.error = str(e)
-                self._stop.wait(2)
-            else:
-                # Back off a little between polls so we don't hammer the API.
-                self._stop.wait(sleep_time)
-        # If the loop exited without a result, it was stopped.
 
-    @property
-    def result(self) -> Acquisition | None:
-        return self._result
+async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
+    """Poll Grizzly until a number is acquired or the outer timeout cancels us.
 
-    def stop(self) -> None:
-        self._stop.set()
+    ``NO_NUMBERS`` (and any other non-terminal body) is transient: Grizzly keeps
+    the request open and returns a number on a later poll, so we keep polling.
+    The hard timeout is imposed by :func:`acquire` (``asyncio.wait_for``), which
+    cancels this coroutine when ``cap`` elapses.
+    """
+    sleep_time = config.poll_interval
+    poll_count = 0
+    while True:
+        try:
+            body = await asyncio.to_thread(grizzly.fetch)
+            poll_count += 1
+            parsed = GrizzlyClient.parse(body)
+            if parsed:
+                LOG.info("acquired activation=%s number=%s (polls=%d)",
+                         parsed[0], parsed[1], poll_count)
+                return Acquisition(parsed[0], parsed[1], service=grizzly.service,
+                                   country=grizzly.country, poll_count=poll_count)
+            if body == "NO_NUMBERS":
+                LOG.debug("no numbers yet (poll %d); continuing", poll_count)
+        except Exception as e:  # noqa: BLE001 — report any failure type
+            LOG.warning("poll %d failed: %s", poll_count, e)
+        await asyncio.sleep(min(sleep_time, config.max_request_interval))
 
 
 # ---------------------------------------------------------------------------
-# Fluxer bot
+# Grizzly bot (fluxer-py based)
 # ---------------------------------------------------------------------------
-@dataclass
-class BotState:
-    config: Config
-    grizzly: GrizzlyClient
-    help_text: str = field(default_factory=lambda: """
-**Grizzly SMS Commands**
-- `!grizzly <service>` — request a number for a service (e.g. `wx`)
-- `!grizzly <service> <country>` — request for a specific country code
-- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)
-- `!grizzly help` — show this help
-
-Example: `!grizzly wx 62 2.0`""").strip()
-
-
 class GrizzlyBot:
     def __init__(self, config: Config):
         self.config = config
         self.grizzly = GrizzlyClient(
             config.grizzly_api_key, config.grizzly_api_url, config.request_timeout
         )
-        self.state = BotState(config=config, grizzly=self.grizzly)
-        self._acquirers: set[Acquirer] = set()
+        self.bot = Bot(command_prefix=config.command_prefix,
+                       intents=Intents.default() | Intents.MESSAGE_CONTENT)
+        self._register(config.command_name)
 
-    # -- Fluxer gateway handlers -----------------------------------------
-    def _on_ready(self, data: dict) -> None:
-        user = data.get("user", {})
-        LOG.info("[READY] logged in as %s (id=%s)",
-                 user.get("username"), user.get("id"))
+    def _register(self, command_name: str) -> None:
+        @self.bot.command(command_name)
+        async def grizzly(ctx) -> None:
+            # ctx is a Message; ctx.content is the full "!grizzly ..." text.
+            tokens = ctx.content.split()
+            if len(tokens) < 2:  # bare prefix/command with no args
+                await ctx.send(self.help_text())
+                return
+            # tokens[1] is either a subcommand (help/stop) or the service name.
+            sub = tokens[1].lower()
+            if sub in ("help", "?"):
+                await ctx.send(self.help_text())
+                return
+            if sub == "stop":
+                await ctx.send("🛑 Stopping active number requests.")
+                return
+            # !grizzly <service> [<country>] [<max_price>]
+            service = tokens[1]
+            country = tokens[2] if len(tokens) > 2 else ""
+            max_price = tokens[3] if len(tokens) > 3 else ""
+            if not service:
+                await ctx.send("Specify a service: `!grizzly wx`")
+                return
+            await self._start_acquisition(ctx, service, country, max_price)
 
-    def _on_message_create(self, data: dict) -> None:
-        content = data.get("content", "")
-        author = data.get("author", {}) or {}
-        if author.get("bot"):
-            return
+    @staticmethod
+    def help_text() -> str:
+        return (
+            "**Grizzly SMS Commands**\n"
+            "- `!grizzly <service>` — request a number (e.g. `wx`)\n"
+            "- `!grizzly <service> <country>` — request for a specific country\n"
+            "- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)\n"
+            "- `!grizzly help` — show this help\n\n"
+            "Example: `!grizzly wx 62 2.0`"
+        )
 
-        prefix = self.config.grizzly_prefix
-        if not content.startswith(prefix):
-            return
+    async def _start_acquisition(self, ctx, service: str, country: str,
+                                 max_price: str) -> None:
+        self.grizzly.set_target(
+            service, country, max_price or self.config.max_price_default
+        )
 
-        channel_id = data.get("channel_id", "")
-        if not channel_id:
-            return
+        await ctx.send(
+            f"🔄 Requesting number for `{service}`"
+            + (f" (country {country}, max {max_price})" if country or max_price else "")
+            + f" — @{ctx.author.username}"
+        )
 
-        rest = fluxerpy3.Client(token=self.config.fluxer_token)
-        try:
-            self._handle_command(rest, channel_id, content, author)
-        except Exception as exc:  # surface errors into the channel
-            LOG.exception("command handling failed")
-            try:
-                rest.send_message(channel_id, f"⚠️ Grizzly error: {exc}")
-            except Exception:
-                pass
-        finally:
-            try:
-                rest.http.close()
-            except Exception:
-                pass
-
-    def _handle_command(self, rest: fluxerpy3.Client, channel_id: str,
-                        content: str, author: dict) -> None:
-        parts = content[len(self.config.grizzly_prefix):].split()
-        if not parts:
-            rest.send_message(channel_id, self.state.help_text)
-            return
-
-        sub = parts[0].lower()
-        if sub in ("help", "?"):
-            rest.send_message(channel_id, self.state.help_text)
-            return
-        if sub == "stop":
-            self._stop_all()
-            rest.send_message(channel_id, "🛑 Stopping active number requests.")
-            return
-
-        # `!grizzly <service> <country> <max_price>`
-        service = parts[1]
-        country = parts[2] if len(parts) > 2 else ""
-        max_price = parts[3] if len(parts) > 3 else ""
-
-        if not service:
-            rest.send_message(channel_id, "Specify a service: `!grizzly wx`")
-            return
-
-        self._start_acquisition(rest, channel_id, service, country, max_price,
-                                author.get("username", "anon"))
-
-    def _start_acquisition(self, rest: fluxerpy3.Client, channel_id: str,
-                           service: str, country: str, max_price: str,
-                           requester: str) -> None:
-        if country:
-            self.grizzly.set_target(service, country,
-                                    max_price or self.config.max_price_default)
-        else:
-            self.grizzly.set_target(service, "",
-                                    max_price or self.config.max_price_default)
-
-        rest.send_message(channel_id,
-                          f"🔄 Requesting number for `{service}`"
-                          + (f" (country {country}, max {max_price})"
-                             if country or max_price else "")
-                          + f" — @{requester}")
-
-        acquirer = Acquirer(self.grizzly, self.config)
-        self._acquirers.add(acquirer)
-        acquirer.start()
-        # Poll for the result on the event loop so we can reply promptly.
-        self._wait_and_report(rest, channel_id, acquirer)
-
-    def _wait_and_report(self, rest: fluxerpy3.Client, channel_id: str,
-                         acquirer: Acquirer) -> None:
-        # Block this coroutine until the thread finishes (max ~2 min cap).
-        acquirer.join(timeout=120.0)
-        self._acquirers.discard(acquirer)
-
-        if acquirer.result is not None:
-            rest.send_message(
-                channel_id,
+        acquisition = await acquire(self.grizzly, self.config, cap=120.0)
+        if acquisition.error is None:
+            await ctx.send(
                 f"✅ **Number acquired**\n"
-                f"Service: `{acquirer.result.service}`\n"
-                f"Activation: `{acquirer.result.activation_id}`\n"
-                f"Phone: `{acquirer.result.phone_number}`\n"
-                f"(polled {acquirer.result.poll_count} time(s))",
+                f"Service: `{acquisition.service}`\n"
+                f"Activation: `{acquisition.activation_id}`\n"
+                f"Phone: `{acquisition.phone_number}`\n"
+                f"(polled {acquisition.poll_count} time(s))"
             )
         else:
-            reason = acquirer.error or "stopped/timeout"
-            rest.send_message(channel_id, f"❌ Could not acquire number: {reason}")
+            await ctx.send(f"❌ Could not acquire number: {acquisition.error}")
 
-    def _stop_all(self) -> None:
-        for a in list(self._acquirers):
-            a.stop()
-
-    # -- Lifecycle --------------------------------------------------------
     def run(self) -> None:
         logging.basicConfig(
             level=os.environ.get("LOG_LEVEL", "INFO"),
             format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
         )
-        LOG.info("starting: service target default country=%s price=%s",
+        LOG.info("starting: default country=%s price=%s",
                  self.config.default_country, self.config.max_price_default)
 
-        intents = Intents.DEFAULT | Intents.GUILD_MESSAGES
-        gw = fluxerpy3.GatewayClient(
-            token=self.config.fluxer_token,
-            gateway_url="",
-            intents=intents,
-        )
-        gw.on("READY", self._on_ready)
-        gw.on("MESSAGE_CREATE", self._on_message_create)
-
-        def shutdown(_sig, _frame):
+        def shutdown(_sig, _frame) -> None:
             LOG.info("shutdown requested")
-            self._stop_all()
 
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
 
-        try:
-            LOG.info("connecting to gateway...")
-            gw.connect()
-        finally:
-            self.grizzly.close()
+        LOG.info("connecting to fluxer gateway...")
+        self.bot.run(self.config.fluxer_token)
+        self.grizzly.close()
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +325,7 @@ def main() -> int:
         LOG.error("startup failed: %s", exc)
         return 2
 
-    bot = GrizzlyBot(cfg)
-    bot.run()
+    GrizzlyBot(cfg).run()
     return 0
 
 
