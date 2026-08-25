@@ -3,9 +3,9 @@ Grizzly SMS Fluxer Bot
 =======================
 
 A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
-the function/decorator-based successor to `discord.py`) that polls the
-**[Grizzly SMS](https://grizzlysms.com)** API for virtual phone numbers and
-delivers them into a Fluxer channel.
+the function/decorator-based successor to `discord.py`) that talks to the
+**[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone numbers,
+check activation status, query balance, list services/countries/prices.
 
 The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
@@ -14,21 +14,23 @@ The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
 This mirrors the reference Grizzly SMS stock bot
 (https://github.com/ErwannCharlier/GrizzlySmsBot) which polls the same endpoint,
-but swaps the ntfy webhook for a live Fluxer front-end.
+but swaps the ntfy webhook for a live Fluxer front-end and implements the whole
+Grizzly SMS activation API instead of just ``getNumber``.
 
-Workflow
---------
+API workflow
+------------
 1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
 2. Register ``!grizzly`` style commands on a text channel.
-3. On ``!grizzly <service>`` (optionally ``<country> <max_price>``), open a
-   Grizzly SMS "number request" and poll ``getNumber`` until Grizzly returns a
-   real phone number (``ACCESS_NUMBER:<activation_id>:<phone_number>``).
-4. Post the acquired number back into the Fluxer channel.
+3. ``!grizzly <service> [<country>] [<max_price>``] opens a number request and
+   polls ``getNumber`` until Grizzly returns a real phone number.
+4. Extra commands: ``status``/``status2``, ``balance``, ``services``,
+   ``countries``, ``prices``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -117,14 +119,20 @@ class Config:
 # Grizzly SMS client
 # ---------------------------------------------------------------------------
 class GrizzlyClient:
-    """Thin wrapper over the Grizzly SMS ``getNumber`` polling endpoint."""
+    """Client for the Grizzly SMS activation API.
+
+    The endpoint is ``handler_api.php`` (GET). Every action takes ``api_key``
+    and the action-specific params. Responses are either ``KEY:VALUE`` text
+    (``getNumber``/``getStatus``/``getBalance``) or JSON (``getPrices``/
+    ``getServicesList``/``getCountries``/``getStatusV2``).
+    """
 
     def __init__(self, api_key: str, api_url: str, timeout: float):
         self.api_key = api_key
         self.api_url = api_url
         self.timeout = timeout
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "grizzly-sms-fluxer/1.0"})
+        self.session.headers.update({"User-Agent": "grizzly-sms-fluxer/2.0"})
         self.service = ""
         self.country = ""
         self.max_price = ""
@@ -137,6 +145,29 @@ class GrizzlyClient:
         self.max_price = max_price
         self.provider_ids = provider_ids
 
+    # -- low level ---------------------------------------------------------
+    def _get(self, action: str, extra_params: Optional[dict] = None) -> dict:
+        params = {"api_key": self.api_key, "action": action}
+        params.update(extra_params or {})
+        resp = self.session.get(self.api_url, params=params, timeout=self.timeout)
+        resp.raise_for_status()
+        return self._parse_response(resp.text)
+
+    @staticmethod
+    def _parse_response(text: str):
+        """Parse a Grizzly response: JSON when it looks like JSON, else text."""
+        text = text.strip()
+        if text.startswith("{"):
+            try:
+                return {"json": json.loads(text)}
+            except json.JSONDecodeError as e:
+                return {"text": text, "error": f"bad_json:{e}"}
+        return {"text": text}
+
+    def close(self) -> None:
+        self.session.close()
+
+    # -- getNumber (number request + parse) --------------------------------
     @property
     def params(self) -> dict[str, str]:
         params = {
@@ -164,8 +195,42 @@ class GrizzlyClient:
             return parts[1], parts[2]
         return None
 
-    def close(self) -> None:
-        self.session.close()
+    # -- getServicesList / getCountries ------------------------------------
+    def get_services(self) -> list[dict]:
+        res = self._get("getServicesList")
+        return res.get("json", {}).get("services", [])
+
+    def get_countries(self) -> list[dict]:
+        res = self._get("getCountries")
+        return res.get("json", {}).get("countries", [])
+
+    # -- getPrices (by country) --------------------------------------------
+    def get_prices(self, service: str = "", country: str = "") -> dict:
+        params = {}
+        if service:
+            params["service"] = service
+        if country:
+            params["country"] = country
+        res = self._get("getPrices", params)
+        return res.get("json", {})
+
+    # -- getBalance --------------------------------------------------------
+    def get_balance(self) -> str:
+        res = self._get("getBalance")
+        return res.get("text", "")
+
+    # -- getStatus / getStatusV2 ------------------------------------------
+    def get_status(self, activation_id: str) -> str:
+        res = self._get("getStatus", {"id": activation_id})
+        return res.get("text", "")
+
+    def get_status_v2(self, activation_id: str) -> dict:
+        return self._get("getStatusV2", {"id": activation_id})
+
+    # -- setStatus ---------------------------------------------------------
+    def set_status(self, activation_id: str, status: str) -> str:
+        res = self._get("setStatus", {"id": activation_id, "status": status})
+        return res.get("text", "")
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +317,24 @@ class GrizzlyBot:
             if sub == "stop":
                 await ctx.send("🛑 Stopping active number requests.")
                 return
+            if sub == "balance":
+                await self._cmd_balance(ctx)
+                return
+            if sub == "services":
+                await self._cmd_services(ctx)
+                return
+            if sub == "countries":
+                await self._cmd_countries(ctx)
+                return
+            if sub == "prices":
+                await self._cmd_prices(ctx, tokens[2:])
+                return
+            if sub in ("status", "status2"):
+                await self._cmd_status(ctx, sub, tokens[2:])
+                return
+            if sub == "setstatus":
+                await self._cmd_setstatus(ctx, tokens[2:])
+                return
             # !grizzly <service> [<country>] [<max_price>]
             service = tokens[1]
             country = tokens[2] if len(tokens) > 2 else ""
@@ -268,6 +351,14 @@ class GrizzlyBot:
             "- `!grizzly <service>` — request a number (e.g. `wx`)\n"
             "- `!grizzly <service> <country>` — request for a specific country\n"
             "- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)\n"
+            "- `!grizzly status2 <activation_id>` — fetch full SMS + code (JSON v2)\n"
+            "- `!grizzly status <activation_id>` — fetch activation status\n"
+            "- `!grizzly setstatus <id> <status>` — -1 cancel, 1 ready, 3 wait-code,\n"
+            "  6 complete, 8 cancel\n"
+            "- `!grizzly balance` — show account balance\n"
+            "- `!grizzly services` — list available services\n"
+            "- `!grizzly countries` — list supported countries\n"
+            "- `!grizzly prices [<service> [<country>]]` — show prices by country\n"
             "- `!grizzly help` — show this help\n\n"
             "Example: `!grizzly wx 62 2.0`"
         )
@@ -295,6 +386,74 @@ class GrizzlyBot:
             )
         else:
             await ctx.send(f"❌ Could not acquire number: {acquisition.error}")
+
+    # -- auxiliary commands ------------------------------------------------
+    async def _cmd_balance(self, ctx) -> None:
+        try:
+            balance = await asyncio.to_thread(self.grizzly.get_balance)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ balance request failed: {e}")
+            return
+        await ctx.send(f"💰 Balance: `{balance}`")
+
+    async def _cmd_services(self, ctx) -> None:
+        try:
+            services = await asyncio.to_thread(self.grizzly.get_services)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ services request failed: {e}")
+            return
+        names = ", ".join(f"{s.get('code')}({s.get('name')})" for s in services[:50])
+        await ctx.send(f"📋 Services ({len(services)}): `{names}`")
+
+    async def _cmd_countries(self, ctx) -> None:
+        try:
+            countries = await asyncio.to_thread(self.grizzly.get_countries)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ countries request failed: {e}")
+            return
+        codes = ", ".join(str(c.get("id")) for c in countries[:50])
+        await ctx.send(f"🌍 Countries ({len(countries)}): `{codes}`")
+
+    async def _cmd_prices(self, ctx, args) -> None:
+        service = args[0] if len(args) > 0 else ""
+        country = args[1] if len(args) > 1 else ""
+        try:
+            prices = await asyncio.to_thread(self.grizzly.get_prices, service, country)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ prices request failed: {e}")
+            return
+        await ctx.send(f"💵 Prices: `{json.dumps(prices)}`")
+
+    async def _cmd_status(self, ctx, variant, args) -> None:
+        activation_id = args[0] if args else ""
+        if not activation_id:
+            await ctx.send("Provide an activation id: `!grizzly status2 12345`")
+            return
+        try:
+            if variant == "status2":
+                res = await asyncio.to_thread(self.grizzly.get_status_v2, activation_id)
+                await ctx.send(f"📨 Status v2 (id {activation_id}):"
+                               f" `{json.dumps(res.get('json', res))}`")
+            else:
+                status = await asyncio.to_thread(self.grizzly.get_status, activation_id)
+                await ctx.send(f"📨 Status (id {activation_id}): `{status}`")
+        except requests.RequestException as e:
+            await ctx.send(f"❌ status request failed: {e}")
+
+    async def _cmd_setstatus(self, ctx, args) -> None:
+        if len(args) < 2:
+            await ctx.send("Provide id and status: `!grizzly setstatus <id> <1|3|6>`")
+            return
+        activation_id, status = args[0], args[1]
+        if status not in ("-1", "1", "3", "6", "8"):
+            await ctx.send("Status must be one of -1, 1, 3, 6, 8.")
+            return
+        try:
+            res = await asyncio.to_thread(self.grizzly.set_status, activation_id, status)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ setstatus request failed: {e}")
+            return
+        await ctx.send(f"🔄 setStatus ({activation_id}/{status}): `{res}`")
 
     def run(self) -> None:
         logging.basicConfig(

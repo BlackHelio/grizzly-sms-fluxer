@@ -42,6 +42,7 @@ async def run():
     assert any("Grizzly SMS Commands" in s for s in m.sent), m.sent
 
     # Case 2: acquire (monkeypatch acquire so it returns instantly)
+    original_acquire = getattr(bot, 'acquire', None)
     sent_log = []
     async def fake_acquire(grizzly, config, cap=120.0):
         return bot.Acquisition(activation_id="ACT-XYZ", phone_number="+628123",
@@ -59,7 +60,8 @@ async def run():
         assert any("ACT-XYZ" in s for s in m2.sent), m2.sent
         assert any("bob" in s for s in m2.sent), m2.sent
     finally:
-        bot.acquire = None
+        if original_acquire is not None:
+            bot.acquire = original_acquire
 
     print("\nE2E WIRING OK")
 
