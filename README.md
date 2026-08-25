@@ -3,22 +3,35 @@
 A **Fluxer** bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/) —
 the function/decorator-based successor to `discord.py`) that polls the
 **[Grizzly SMS](https://grizzlysms.com)** API for virtual phone numbers and
-delivers them into a Fluxer channel.
+delivers them into a Fluxer channel in near-real-time.
+
+## What it does
+
+On `!grizzly wx 62 2.0` it opens a Grizzly SMS *number request* and polls
+`getNumber` until Grizzly returns a real number (`ACCESS_NUMBER:<id>:<number>`).
+Once returned it posts back to your channel with the activation id and the
+phone number, e.g.:
+
+```
+✅ Number acquired — ACT-999  Phone: +628****6789
+```
+
+In practice you type a service (Apple, Google, WhatsApp, Telegram…), optionally
+a country code and a price cap, and the bot quietly fetches a disposable number
+and reports it back the moment Grizzly has one.
 
 ## How it works
 
-1. Connects to the Fluxer gateway via `fluxer.Bot`.
-2. Listens for `!grizzly` commands in a configured text channel.
-3. On `!grizzly wx 62 2.0` it opens a Grizzly SMS *number request* and polls
-   `getNumber` until Grizzly returns a real number.
-4. Each request runs on a background thread from a pool of `THREADS` slots, so
-   the bot can fetch several numbers at once. When a request finishes (number
-   acquired, price cap hit, or the request is cancelled) the bot posts back to
-   the channel with the outcome — even after the original caller has moved on.
-5. After every purchase the bot always posts the current account balance.
-6. If the balance is too low to cover the requested price cap, the bot shows a
-   `!grizzly topup` address and automatically retries once the balance is topped
-   up (up to ~60s).
+1. Connects to the Fluxer gateway via `fluxer.Bot` and listens for `!grizzly`
+   commands in a configured text channel.
+2. Each request runs on a **background thread** from a pool of `THREADS` slots,
+   so the bot can fetch several numbers at once (one slot per active request).
+3. On success the bot **posts the number back to the channel** — even after the
+   person who issued the command has moved on.
+4. After **every purchase** the bot always posts the current account balance.
+5. If the balance is too low to cover the price cap, the bot replies with a
+   `!grizzly topup` address and returns control — **no automatic retry**; just
+   top up and re-run `!grizzly wx`.
 
 This mirrors the reference
 [Grizzly SMS stock bot](https://github.com/ErwannCharlier/GrizzlySmsBot),
@@ -26,49 +39,81 @@ which polls the same endpoint, but swaps the ntfy webhook for a live Fluxer
 front-end and implements the whole Grizzly SMS activation API instead of just
 `getNumber`.
 
-### Crypto top-up
-Grizzly's `GetStaticCryptoWallet` endpoint returns a USDT (Tron) wallet address.
-`!grizzly topup` shows it; the same address is shown automatically when the
-balance is too low for a request. Funds are credited automatically for amounts
-starting from 50 USD.
+## Commands
 
-## Grizzly SMS API
-
-- Endpoint: `https://api.grizzlysms.com/stubs/handler_api.php` (GET)
-- Required param: `api_key`, `action`, `service`, `country`, `maxPrice`
-- Response: `ACCESS_NUMBER:<activation_id>:<phone_number>` on success, or `NO_NUMBERS`
-- Docs: <https://grizzlysms.com/docs> (also <https://grizzlysms.com/docs-old>)
-- Top-up (crypto wallet): `https://api.grizzlysms.com/public/crypto/wallet?api_key=$api_key&coin=usdt&network=tron`
-  (GET) → `{"wallet_address": "..."`. `coin`/`network` optional (defaults USDT/Tron).
-
-## Usage
-
-Commands in the Fluxer channel (default prefix `!grizzly`):
+Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy.
 
 | Command | Description |
 | --- | --- |
 | `!grizzly wx` | Request a number for service `wx` (Apple) |
-| `!grizzly wx 62` | ...for country code 62 |
-| `!grizzly wx 62 2.0` | ...with a price cap of 2.0 |
+| `!grizzly wx 62` | …for country code 62 |
+| `!grizzly wx 62 2.0` | …with a price cap of 2.0 (skips anything pricier) |
+| `!grizzly status 583924716` | Fetch activation status (`STATUS_OK:<code>`) |
 | `!grizzly status2 583924716` | Fetch full SMS + code (JSON v2) |
-| `!grizzly status 583924716` | Fetch activation status (`STATUS_OK:code`) |
-| `!grizzly setstatus <id> <n>` | `-1` cancel, `1` ready, `3` wait-code, `6` complete, `8` cancel |
+| `!grizzly setstatus 583924716 3` | Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |
 | `!grizzly balance` | Show account balance |
 | `!grizzly services` | List available services |
 | `!grizzly countries` | List supported countries |
 | `!grizzly prices wx 62` | Show prices (optionally filtered by service/country) |
-| `!grizzly topup` | Show a USDT (Tron) top-up address (also auto-shown when balance is low) |
+| `!grizzly topup` | Show the top-up address (see below) |
 | `!grizzly help` | Show help |
 | `!grizzly stop` | Stop the bot (cancels active requests) |
 
-## Configuration
+## Crypto top-up
 
-Copy `.env.example` to `.env` and fill in values:
+Grizzly's `GetStaticCryptoWallet` endpoint returns a **USDT (Tron)** wallet
+address. `!grizzly topup` shows it; the same address is shown automatically when
+the balance is too low for a request. Funds are credited automatically for
+amounts starting from 50 USD.
+
+## Grizzly SMS API
+
+- Endpoint: `https://api.grizzlysms.com/stubs/handler_api.php` (GET)
+- Required params: `api_key`, `action`, `service`, `country`, `maxPrice`
+- Success: `ACCESS_NUMBER:<activation_id>:<phone_number>`; otherwise `NO_NUMBERS`
+- Docs: <https://grizzlysms.com/docs> (also <https://grizzlysms.com/docs-old>)
+- Top-up (crypto wallet): `https://api.grizzlysms.com/public/crypto/wallet?api_key=$api_key&coin=usdt&network=tron`
+  (GET) → `{"wallet_address": "..."`. `coin`/`network` optional (defaults USDT/Tron).
+
+## Quick start (Docker) ⚡
+
+The fastest way to run this is Compose — build the image, drop in a `.env`, and
+go:
 
 ```bash
+# 1. Create your env from the template
 cp .env.example .env
-# edit .env with your Grizzly + Fluxer credentials
+nano .env            # fill in the three values below
+
+# 2. Build + start (detach)
+docker compose up -d --build
+
+# 3. Watch logs, stop, update
+docker compose logs -f grizzly-bot
+docker compose down
+# (next update: git pull && docker compose up -d --build)
 ```
+
+That's it — the bot runs as `grizzly-bot` and reads credentials from `.env`.
+
+> The Compose file is standard `docker build` syntax. If you don't have the
+> Compose plugin, you can build the image directly with `docker build -t
+> grizzly-sms-fluxer .` and run the container with the same env vars.
+
+## Quick start (bare)
+
+Prefer to run it on your host? Same env, one more step:
+
+```bash
+uv venv
+uv pip install -r requirements.txt
+set -a; source .env; set +a
+python bot.py
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in the values.
 
 | Variable | Required | Description |
 | --- | --- | --- |
@@ -84,15 +129,6 @@ cp .env.example .env
 | `MAX_REQUEST_INTERVAL` | no | Max pause on HTTP error (default 5) |
 | `LOG_LEVEL` | no | `INFO` or `DEBUG` |
 
-## Run
-
-```bash
-uv venv
-uv pip install -r requirements.txt
-set -a; source .env; set +a
-python bot.py
-```
-
 ## Tests
 
 ```bash
@@ -102,10 +138,9 @@ python -m pytest -q
 
 ## Notes
 
-- **PyPI package** is `fluxer-py`; the **import** name is `fluxer`
-  (`import fluxer`, `from fluxer import Bot, Intents`). Install with
-  `pip install fluxer-py` (or `uv add fluxer-py`).
-- fluxer.py uses prefix-command matching: `command_prefix="!"` + command name
+- The **PyPI package** is `fluxer-py`; the **import** name is `fluxer`
+  (`import fluxer`, `from fluxer import Bot, Intents`).
+- fluxer uses prefix-command matching: `command_prefix="!"` + command name
   `grizzly` matches `!grizzly`. The prefix is configurable via `GRIZZLY_PREFIX`.
 - Rate-limit responsibly; Grizzly may reject over-aggressive polling.
 - Keep credentials out of git (`.gitignore` covers `.env`).
