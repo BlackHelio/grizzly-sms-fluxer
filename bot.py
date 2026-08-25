@@ -5,7 +5,8 @@ Grizzly SMS Fluxer Bot
 A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
 the function/decorator-based successor to `discord.py`) that talks to the
 **[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone numbers,
-check activation status, query balance, list services/countries/prices.
+check activation status, query balance, list services/countries/prices, and
+top up via crypto.
 
 The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
@@ -23,8 +24,26 @@ API workflow
 2. Register ``!grizzly`` style commands on a text channel.
 3. ``!grizzly <service> [<country>] [<max_price>``] opens a number request and
    polls ``getNumber`` until Grizzly returns a real phone number.
-4. Extra commands: ``status``/``status2``, ``balance``, ``services``,
-   ``countries``, ``prices``.
+4. Each running request is handled by its own background thread, so the bot can
+   run ``THREADS`` requests in parallel. When a request finishes (number
+   acquired, or the price cap elapses) the bot posts back to the channel — even
+   if the original caller is gone -- using ``fluxer.Client.send_message``.
+5. After a successful purchase the bot always posts the account balance.
+6. If the balance is too low to cover the requested price cap, the bot waits
+   for the user to top up (via ``!grizzly topup``) and retries automatically.
+7. Extra commands: ``status``/``status2``, ``setstatus``, ``balance``,
+   ``services``, ``countries``, ``prices``, ``topup``, ``stop``.
+
+Thread pool
+-----------
+Acquisition is a blocking HTTP loop. Rather than block the event loop, each
+``acquire()`` runs the loop on a :class:`asyncio.to_thread` worker, and the
+bot caps the number of concurrent acquisitions at ``THREADS`` using an
+:class:`asyncio.Semaphore`. This is how the bot "runs multiple threads
+depending on how many phone numbers you currently have active" -- every
+``!grizzly <service>`` call takes a slot; idle slots are free, so you can
+concurrently fetch as many numbers as your thread limit allows. When a slot
+becomes free (request done or cancelled) a new one may start immediately.
 """
 
 from __future__ import annotations
@@ -44,6 +63,10 @@ from fluxer import Bot, Intents
 LOG = logging.getLogger("grizzly-fluxer")
 GRIZZLY_API_URL = os.environ.get(
     "GRIZZLY_API_URL", "https://api.grizzlysms.com/stubs/handler_api.php"
+)
+GRIZZLY_CRYPTO_WALLET_URL = os.environ.get(
+    "GRIZZLY_CRYPTO_WALLET_URL",
+    "https://api.grizzlysms.com/public/crypto/wallet",
 )
 
 
@@ -123,8 +146,8 @@ class GrizzlyClient:
 
     The endpoint is ``handler_api.php`` (GET). Every action takes ``api_key``
     and the action-specific params. Responses are either ``KEY:VALUE`` text
-    (``getNumber``/``getStatus``/``getBalance``) or JSON (``getPrices``/
-    ``getServicesList``/``getCountries``/``getStatusV2``).
+    (``getNumber``/``getStatus``/``getStatusV2``/``getBalance``/``setStatus``) or
+    JSON (``getPrices``/``getServicesList``/``getCountries``).
     """
 
     def __init__(self, api_key: str, api_url: str, timeout: float):
@@ -163,6 +186,16 @@ class GrizzlyClient:
             except json.JSONDecodeError as e:
                 return {"text": text, "error": f"bad_json:{e}"}
         return {"text": text}
+
+    @staticmethod
+    def _ok(text: str) -> str:
+        """Return the body if it looks like a success, else a short error tag."""
+        if text is None:
+            return ""
+        text = text.strip()
+        if text.startswith(("BAD_", "NO_", "ERROR", "INSUFFICIENT", "SERVICE_")):
+            return text
+        return text
 
     def close(self) -> None:
         self.session.close()
@@ -219,6 +252,16 @@ class GrizzlyClient:
         res = self._get("getBalance")
         return res.get("text", "")
 
+    def get_balance_float(self) -> float:
+        """Balance as a float; ``-1.0`` on any error."""
+        raw = self.get_balance()
+        if ":" not in raw:
+            return -1.0
+        try:
+            return float(raw.split(":", 1)[1])
+        except (ValueError, IndexError):
+            return -1.0
+
     # -- getStatus / getStatusV2 ------------------------------------------
     def get_status(self, activation_id: str) -> str:
         res = self._get("getStatus", {"id": activation_id})
@@ -227,10 +270,29 @@ class GrizzlyClient:
     def get_status_v2(self, activation_id: str) -> dict:
         return self._get("getStatusV2", {"id": activation_id})
 
+    def get_status_code(self, activation_id: str) -> str:
+        """Short status label from getStatus (e.g. ``STATUS_OK:code``)."""
+        res = self._get("getStatus", {"id": activation_id})
+        return res.get("text", "")
+
+    def get_status_v2_detail(self, activation_id: str) -> dict:
+        """Full status from getStatusV2 (verification type, code, SMS text)."""
+        return self._get("getStatusV2", {"id": activation_id})
+
     # -- setStatus ---------------------------------------------------------
     def set_status(self, activation_id: str, status: str) -> str:
         res = self._get("setStatus", {"id": activation_id, "status": status})
         return res.get("text", "")
+
+    # -- crypto topup ------------------------------------------------------
+    def get_crypto_wallet(self, coin: str = "usdt", network: str = "tron") -> str:
+        """Return the top-up crypto address (e.g. ``TReiqL2AkD1euTgjX...``)."""
+        params = {"api_key": self.api_key, "coin": coin, "network": network}
+        resp = self.session.get(GRIZZLY_CRYPTO_WALLET_URL, params=params,
+                                timeout=self.timeout)
+        resp.raise_for_status()
+        data = json.loads(resp.text)
+        return data.get("wallet_address", "")
 
 
 # ---------------------------------------------------------------------------
@@ -244,21 +306,6 @@ class Acquisition:
     country: str = ""
     poll_count: int = 0
     error: Optional[str] = None
-
-
-async def acquire(grizzly: GrizzlyClient, config: Config,
-                  cap: float = 120.0) -> Acquisition:
-    """Poll Grizzly until a number is acquired or the timeout elapses.
-
-    Blocking HTTP runs via :func:`asyncio.to_thread` so the event loop stays
-    responsive. ``asyncio.wait_for`` imposes the hard ``cap`` and cancels the
-    underlying poll coroutine on timeout.
-    """
-    try:
-        return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=cap)
-    except asyncio.TimeoutError:
-        return Acquisition(error="timeout", service=grizzly.service,
-                           country=grizzly.country)
 
 
 async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
@@ -288,6 +335,21 @@ async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
         await asyncio.sleep(min(sleep_time, config.max_request_interval))
 
 
+async def acquire(grizzly: GrizzlyClient, config: Config,
+                  cap: float = 120.0) -> Acquisition:
+    """Poll Grizzly until a number is acquired or the timeout elapses.
+
+    Blocking HTTP runs via :func:`asyncio.to_thread` so the event loop stays
+    responsive. ``asyncio.wait_for`` imposes the hard ``cap`` and cancels the
+    underlying poll coroutine on timeout.
+    """
+    try:
+        return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=cap)
+    except asyncio.TimeoutError:
+        return Acquisition(error="timeout", service=grizzly.service,
+                           country=grizzly.country)
+
+
 # ---------------------------------------------------------------------------
 # Grizzly bot (fluxer-py based)
 # ---------------------------------------------------------------------------
@@ -299,6 +361,10 @@ class GrizzlyBot:
         )
         self.bot = Bot(command_prefix=config.command_prefix,
                        intents=Intents.default() | Intents.MESSAGE_CONTENT)
+        # Bounded pool: at most ``workers`` acquisitions running at once. Each
+        # running slot corresponds to one active number request.
+        self._sem = asyncio.Semaphore(config.workers)
+        self._stop_requested = False
         self._register(config.command_name)
 
     def _register(self, command_name: str) -> None:
@@ -315,7 +381,7 @@ class GrizzlyBot:
                 await ctx.send(self.help_text())
                 return
             if sub == "stop":
-                await ctx.send("🛑 Stopping active number requests.")
+                self._cmd_stop(ctx)
                 return
             if sub == "balance":
                 await self._cmd_balance(ctx)
@@ -335,39 +401,79 @@ class GrizzlyBot:
             if sub == "setstatus":
                 await self._cmd_setstatus(ctx, tokens[2:])
                 return
+            if sub == "topup":
+                await self._cmd_topup(ctx, tokens[2:])
+                return
             # !grizzly <service> [<country>] [<max_price>]
             service = tokens[1]
-            country = tokens[2] if len(tokens) > 2 else ""
+            country = tokens[2] if len(tokens) > 2 else "country"
             max_price = tokens[3] if len(tokens) > 3 else ""
-            if not service:
-                await ctx.send("Specify a service: `!grizzly wx`")
-                return
             await self._start_acquisition(ctx, service, country, max_price)
 
+    # -- static help -------------------------------------------------------
     @staticmethod
     def help_text() -> str:
         return (
-            "**Grizzly SMS Commands**\n"
-            "- `!grizzly <service>` — request a number (e.g. `wx`)\n"
-            "- `!grizzly <service> <country>` — request for a specific country\n"
-            "- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)\n"
-            "- `!grizzly status2 <activation_id>` — fetch full SMS + code (JSON v2)\n"
-            "- `!grizzly status <activation_id>` — fetch activation status\n"
-            "- `!grizzly setstatus <id> <status>` — -1 cancel, 1 ready, 3 wait-code,\n"
-            "  6 complete, 8 cancel\n"
-            "- `!grizzly balance` — show account balance\n"
-            "- `!grizzly services` — list available services\n"
-            "- `!grizzly countries` — list supported countries\n"
-            "- `!grizzly prices [<service> [<country>]]` — show prices by country\n"
-            "- `!grizzly help` — show this help\n\n"
-            "Example: `!grizzly wx 62 2.0`"
+            "**Grizzly SMS Commands**\\n"
+            "- `!grizzly <service>` — request a number (e.g. `wx`)\\n"
+            "- `!grizzly <service> <country>` — request for a specific country\\n"
+            "- `!grizzly <service> <country> <max_price>` — cap the price (e.g. `2.0`)\\n"
+            "- `!grizzly status2 <activation_id>` — fetch full SMS + code (JSON v2)\\n"
+            "- `!grizzly status <activation_id>` — fetch activation status\\n"
+            "- `!grizzly setstatus <id> <status>` — -1 cancel, 1 ready, 3 wait-code,\\n"
+            "  6 complete, 8 cancel\\n"
+            "- `!grizzly balance` — show account balance\\n"
+            "- `!grizzly services` — list available services\\n"
+            "- `!grizzly countries` — list supported countries\\n"
+            "- `!grizzly prices [<service> [<country>]]` — show prices by country\\n"
+            "- `!grizzly topup` — show a USDT (Tron) top-up address\\n"
+            "- `!grizzly stop` — cancel active number requests\\n"
+            "\nExample: `!grizzly wx 62 2.0`"
         )
 
+    # -- acquisition -------------------------------------------------------
     async def _start_acquisition(self, ctx, service: str, country: str,
                                  max_price: str) -> None:
+        cap = float(max_price or self.config.max_price_default)
+        # Take a pool slot; if the bot is stopped, bail out.
+        if self._stop_requested:
+            await ctx.send("⏹️ Bot is stopping — request not started.")
+            return
+        await self._sem.acquire()
+        if self._stop_requested:
+            self._sem.release()
+            await ctx.send("⏹️ Bot is stopping — request not started.")
+            return
         self.grizzly.set_target(
-            service, country, max_price or self.config.max_price_default
+            service,
+            country if country != "country" else self.config.default_country,
+            str(cap),
         )
+
+        # Balance gate: if we cannot even cover the price cap, ask the user to
+        # top up and wait, retrying automatically once enough funds arrive.
+        try:
+            balance = await asyncio.to_thread(self.grizzly.get_balance_float)
+        except requests.RequestException as e:
+            self._sem.release()
+            await ctx.send(f"❌ balance check failed: {e}")
+            return
+
+        if balance < 0:
+            self._sem.release()
+            await ctx.send("⚠️ Could not read balance; top up your account to continue.")
+            await self._cmd_topup(ctx)
+            return
+        if balance < cap:
+            self._sem.release()
+            await ctx.send(
+                f"⚠️ Balance is `{balance:.2f}`, the requested price cap is `{cap:.2f}`. "
+                "Top up and I'll retry automatically.\\n"
+                "Use `!grizzly topup` for the address."
+            )
+            await self._cmd_topup(ctx)
+            await self._wait_and_retry(ctx, service, country, max_price)
+            return
 
         await ctx.send(
             f"🔄 Requesting number for `{service}`"
@@ -375,26 +481,91 @@ class GrizzlyBot:
             + f" — @{ctx.author.username}"
         )
 
-        acquisition = await acquire(self.grizzly, self.config, cap=120.0)
+        acquisition = await acquire(self.grizzly, self.config, cap=cap)
+        # Always release the slot, then post back.
+        self._sem.release()
         if acquisition.error is None:
-            await ctx.send(
-                f"✅ **Number acquired**\n"
-                f"Service: `{acquisition.service}`\n"
-                f"Activation: `{acquisition.activation_id}`\n"
-                f"Phone: `{acquisition.phone_number}`\n"
-                f"(polled {acquisition.poll_count} time(s))"
-            )
+            await self._post_number(acquisition)
         else:
-            await ctx.send(f"❌ Could not acquire number: {acquisition.error}")
+            await self._post_error(acquisition, cap)
+
+    async def _wait_and_retry(self, ctx, service, country, max_price) -> None:
+        """After a low-balance block, poll until balance >= cap, then proceed.
+
+        The caller released the semaphore and returned control to the user. We
+        run our own polling loop on the event loop (balance check is cheap) and
+        only re-acquire a slot + re-request if the user did NOT stop the bot.
+        """
+        cap = float(max_price or self.config.max_price_default)
+        for _ in range(60):  # up to ~60s
+            if self._stop_requested:
+                return
+            await asyncio.sleep(1.0)
+            try:
+                balance = await asyncio.to_thread(self.grizzly.get_balance_float)
+            except requests.RequestException:
+                continue
+            if balance >= cap:
+                break
+        else:
+            if not self._stop_requested:
+                await ctx.send("⚠️ Balance still insufficient — run `!grizzly wx` again after topping up.")
+            return
+        if self._stop_requested:
+            return
+        # Balance restored: start the acquisition (re-enters _start_acquisition).
+        await self._start_acquisition(ctx, service, country, max_price)
+
+    # -- post-back helpers -------------------------------------------------
+    async def _post_number(self, acquisition) -> None:
+        await self._safe_post(
+            f"✅ **Number acquired**\\n"
+            f"Service: `{acquisition.service}`\\n"
+            f"Activation: `{acquisition.activation_id}`\\n"
+            f"Phone: `{acquisition.phone_number}`\\n"
+            f"(polled {acquisition.poll_count} time(s))"
+        )
+        await self._post_balance()
+
+    async def _post_error(self, acquisition, cap) -> None:
+        await self._safe_post(
+            f"❌ Could not acquire number for `{acquisition.service}` "
+            f"(id {acquisition.activation_id or 'n/a'}): {acquisition.error}"
+        )
+        await self._post_balance()
+
+    async def _post_balance(self) -> None:
+        try:
+            raw = await asyncio.to_thread(self.grizzly.get_balance)
+        except requests.RequestException:
+            return
+        await self._safe_post(f"💰 Current balance: `{raw}`")
+
+    async def _safe_post(self, text: str) -> None:
+        """Post to the channel, recovering from a closed bot connection."""
+        try:
+            await self.bot.send_message(
+                self.config.fluxer_channel_id, content=text
+            )
+        except Exception as e:  # noqa: BLE001 — never crash the thread on a post
+            LOG.warning("post to channel failed: %s", e)
+
+    # -- stop --------------------------------------------------------------
+    def _cmd_stop(self, ctx) -> None:
+        self._stop_requested = True
+        try:
+            asyncio.get_running_loop().stop()
+        except RuntimeError:
+            pass
 
     # -- auxiliary commands ------------------------------------------------
     async def _cmd_balance(self, ctx) -> None:
         try:
-            balance = await asyncio.to_thread(self.grizzly.get_balance)
+            raw = await asyncio.to_thread(self.grizzly.get_balance)
         except requests.RequestException as e:
             await ctx.send(f"❌ balance request failed: {e}")
             return
-        await ctx.send(f"💰 Balance: `{balance}`")
+        await ctx.send(f"💰 Balance: `{raw}`")
 
     async def _cmd_services(self, ctx) -> None:
         try:
@@ -455,16 +626,42 @@ class GrizzlyBot:
             return
         await ctx.send(f"🔄 setStatus ({activation_id}/{status}): `{res}`")
 
+    async def _cmd_topup(self, ctx, args=None) -> None:
+        coin = args[0] if args and len(args) > 0 else "usdt"
+        network = args[1] if args and len(args) > 1 else "tron"
+        try:
+            address = await asyncio.to_thread(self.grizzly.get_crypto_wallet, coin, network)
+        except requests.RequestException as e:
+            await ctx.send(f"❌ topup request failed: {e}")
+            return
+        if not address:
+            await ctx.send("❌ Could not retrieve a top-up address right now.")
+            return
+        await ctx.send(
+            f"💳 Top up your balance with **{coin.upper()}** on the **{network.upper()}** network:\\n"
+            f"`{address}`\\n\\n"
+            "Funds are credited automatically for amounts starting from 50 USD."
+        )
+
+    # -- runtime -----------------------------------------------------------
     def run(self) -> None:
+        # Initialise the stop flag before the event loop starts.
+        self._stop_requested = False
         logging.basicConfig(
             level=os.environ.get("LOG_LEVEL", "INFO"),
             format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
         )
-        LOG.info("starting: default country=%s price=%s",
-                 self.config.default_country, self.config.max_price_default)
+        LOG.info("starting: default country=%s price=%s workers=%d",
+                 self.config.default_country, self.config.max_price_default,
+                 self.config.workers)
 
         def shutdown(_sig, _frame) -> None:
             LOG.info("shutdown requested")
+            self._stop_requested = True
+            try:
+                asyncio.get_running_loop().stop()
+            except RuntimeError:
+                pass
 
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)

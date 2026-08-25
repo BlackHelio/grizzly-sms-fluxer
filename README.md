@@ -11,12 +11,26 @@ delivers them into a Fluxer channel.
 2. Listens for `!grizzly` commands in a configured text channel.
 3. On `!grizzly wx 62 2.0` it opens a Grizzly SMS *number request* and polls
    `getNumber` until Grizzly returns a real number.
-4. Posts the acquired number + activation ID back into the Fluxer channel.
+4. Each request runs on a background thread from a pool of `THREADS` slots, so
+   the bot can fetch several numbers at once. When a request finishes (number
+   acquired, price cap hit, or the request is cancelled) the bot posts back to
+   the channel with the outcome — even after the original caller has moved on.
+5. After every purchase the bot always posts the current account balance.
+6. If the balance is too low to cover the requested price cap, the bot shows a
+   `!grizzly topup` address and automatically retries once the balance is topped
+   up (up to ~60s).
 
 This mirrors the reference
 [Grizzly SMS stock bot](https://github.com/ErwannCharlier/GrizzlySmsBot),
 which polls the same endpoint, but swaps the ntfy webhook for a live Fluxer
-front-end.
+front-end and implements the whole Grizzly SMS activation API instead of just
+`getNumber`.
+
+### Crypto top-up
+Grizzly's `GetStaticCryptoWallet` endpoint returns a USDT (Tron) wallet address.
+`!grizzly topup` shows it; the same address is shown automatically when the
+balance is too low for a request. Funds are credited automatically for amounts
+starting from 50 USD.
 
 ## Grizzly SMS API
 
@@ -24,6 +38,8 @@ front-end.
 - Required param: `api_key`, `action`, `service`, `country`, `maxPrice`
 - Response: `ACCESS_NUMBER:<activation_id>:<phone_number>` on success, or `NO_NUMBERS`
 - Docs: <https://grizzlysms.com/docs> (also <https://grizzlysms.com/docs-old>)
+- Top-up (crypto wallet): `https://api.grizzlysms.com/public/crypto/wallet?api_key=$api_key&coin=usdt&network=tron`
+  (GET) → `{"wallet_address": "..."`. `coin`/`network` optional (defaults USDT/Tron).
 
 ## Usage
 
@@ -34,8 +50,16 @@ Commands in the Fluxer channel (default prefix `!grizzly`):
 | `!grizzly wx` | Request a number for service `wx` (Apple) |
 | `!grizzly wx 62` | ...for country code 62 |
 | `!grizzly wx 62 2.0` | ...with a price cap of 2.0 |
+| `!grizzly status2 583924716` | Fetch full SMS + code (JSON v2) |
+| `!grizzly status 583924716` | Fetch activation status (`STATUS_OK:code`) |
+| `!grizzly setstatus <id> <n>` | `-1` cancel, `1` ready, `3` wait-code, `6` complete, `8` cancel |
+| `!grizzly balance` | Show account balance |
+| `!grizzly services` | List available services |
+| `!grizzly countries` | List supported countries |
+| `!grizzly prices wx 62` | Show prices (optionally filtered by service/country) |
+| `!grizzly topup` | Show a USDT (Tron) top-up address (also auto-shown when balance is low) |
 | `!grizzly help` | Show help |
-| `!grizzly stop` | Stop active requests |
+| `!grizzly stop` | Stop the bot (cancels active requests) |
 
 ## Configuration
 
