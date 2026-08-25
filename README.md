@@ -77,10 +77,14 @@ amounts starting from 50 USD.
 
 ## Quick start (Docker) ⚡
 
-Build the image, set your credentials, and go:
+Secrets live in a `.env` file (git-ignored) that the compose loads via
+`env_file:` — never hardcoded into the compose.
 
 ```bash
-# 1. Replace the three placeholders in docker-compose.yml with your real values
+# 1. Create your .env from the example and fill in your values
+cp .env.example .env
+$EDITOR .env            # replace the three REPLACE_WITH_… values
+
 # 2. Build + start (detach)
 docker compose up -d --build
 
@@ -90,32 +94,57 @@ docker compose down
 # (next update: git pull && docker compose up -d --build)
 ```
 
-That's it — the bot runs as `grizzly-bot` with its credentials in the `environment:` block of the compose.
+That's it — the bot runs as `grizzly-bot`, with all of its config coming from
+the `environment:` section of `docker-compose.yml`, sourced from your `.env`.
+
+## The Compose File 📋
+
+Copy/paste this directly into `docker-compose.yml`, then `docker compose
+up -d --build` from this same directory. Everything real lives in `.env`; the
+compose only points at it.
+
+```yaml
+services:
+  grizzly-bot:
+    build: .
+    image: grizzly-sms-fluxer:latest
+    container_name: grizzly-bot
+    restart: unless-stopped
+    # secrets + config loaded from .env (git-ignored)
+    env_file:
+      - .env
+```
 
 ## Deploying in Portainer 🐳
 
-Deploy the compose as a **stack**. The three secrets and the base directory are set in the stack form:
+Two ways to deploy, same result.
 
-**1. Secrets** — paste the compose in the stack editor, then edit the three values in the `environment:` block at the bottom:
+**A — `docker compose` (recommended).** Same commands as the CLI, just run
+them against `~/srv/grizzly/grizzly-sms-fluxer/`. `.env` is loaded the same
+way; nothing to paste.
 
-```yaml
-- GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
-- FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
-- FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
-```
+**B — Portainer "Compose" deploy.** Portainer can deploy a Compose file from
+a directory instead of a bare stack. Point it at the repo folder and it runs
+`docker compose up -d --build` for you.
 
-(Optionally `GRIZZLY_PREFIX` and `LOG_LEVEL`.)
+> **Note:** the legacy Swarm **stack** deploy in Portainer does **not**
+> support `env_file`, so secrets won't load there. Use method A, or Portainer's
+> newer **Compose** (non-Swarm) stack deploy. Your `build:` compose is
+> standalone Compose, which is why `env_file:` works.
 
-**2. Where files go** — at the top of the stack form, Portainer has a **Stack base directory** field. Set it to where you want the stack files stored, e.g.
+The **Stack base directory** field — at the top of the stack form — is where
+Portainer writes the compose and metadata. Set it to e.g.
 
 ```
 /opt/portainer/stacks/grizzly-sms-fluxer
 ```
 
-That folder holds the generated compose file and stack metadata. The bot writes nothing else at runtime — all output is stdout — so there is no data directory to manage inside the container.
+That folder holds the generated compose file and stack metadata. The bot writes
+nothing else at runtime — all output is stdout — so there is no data directory
+to manage inside the container.
 
 > The Compose file uses standard `docker build` syntax, so it works both as a
-> Portainer stack and with plain `docker compose up -d --build`.
+> Portainer Compose stack and with plain `docker compose up -d --build`.
 
 ### Where the image comes from
 
@@ -179,9 +208,9 @@ python bot.py
 
 ## Configuration
 
-The bot reads all of these from the environment. In Docker/Portainer they live in
-the `environment:` block of `docker-compose.yml`; in the bare section they're
-`export`ed before `python bot.py`.
+The bot reads all of these from the environment. In Docker/Portainer they come from
+the `.env` file (loaded via `env_file:` in `docker-compose.yml`); in the bare
+section they're `export`ed before `python bot.py`.
 
 | Variable | Required | Description |
 | --- | --- | --- |
