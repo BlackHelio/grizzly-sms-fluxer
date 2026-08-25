@@ -107,27 +107,17 @@ The real, up-to-date compose file lives in the repo at `docker-compose.yml` —
 you don't need to create it manually; the Quick start and Portainer deploy both
 use it. It's shown here for reference so you can see what gets built.
 
-The one part that matters outside the repo is the **build context**
-(`build: context:` in the file) — it tells Docker / Portainer *where the repo
-files are*. It defaults to the current directory (`.`), i.e. the folder holding
-`docker-compose.yml`. If you keep the repo somewhere other than where you run
-`docker compose`, override it via the `REPO_DIR` env var:
-
-```bash
-export REPO_DIR=/srv/grizzly/grizzly-sms-fluxer
-docker compose up -d --build
-```
-
-If you're deploying through Portainer (see below), copy/paste this block in —
-it's the only place the file needs to be reproduced, and you'll want to set
-`build: context` to your repo path there:
+The one bit that's worth a look before you use it is the **`volumes:`** line —
+it mounts the folder holding this repo into the container, and the path on the
+left is yours to change (see `Volumes` below). Copy/paste this block if you're
+deploying through Portainer, since that's the only place you need to reproduce
+the file:
 
 ```yaml
 services:
   grizzly-bot:
-    # build context = directory holding the Dockerfile + bot.py + requirements.txt
+    # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
     build:
-      context: ${REPO_DIR:-.}
       dockerfile: Dockerfile
 
     image: grizzly-sms-fluxer:latest
@@ -138,11 +128,11 @@ services:
     env_file:
       - .env
 
-    # OPTIONAL: mount a host directory to capture logs.
-    # The bot is stateless and writes nothing at runtime other than stdout,
-    # so this volume is not required — remove it if you don't need it.
+    # Mount the repo directory into the container. Change the path on the left
+    # to wherever your clone of this repo actually lives, e.g.:
+    #   - /srv/grizzly/grizzly-sms-fluxer:/repo
     volumes:
-      - ./logs:/var/log/grizzly
+      - .:/repo
 
     # --- ALTERNATIVE to env_file: uncomment these three and DELETE the env_file: block above.
     # Do NOT use both env_file and environment together.
@@ -178,8 +168,8 @@ paste.
 a directory instead of a bare stack. To deploy through it:
 
 1. Clone the repo (Portainer needs the actual files to build from).
-2. Point the compose at them — set `build: context` to the repo path (or use
-   the `REPO_DIR` env var; see `The Compose File` above).
+2. In the compose, set the `volumes:` path to your repo folder — e.g.
+   `/srv/grizzly/grizzly-sms-fluxer:/repo` — where the clone lives.
 3. Paste the compose block from `The Compose File` into Portainer's compose
    editor and fill in the three secrets in `.env`.
 4. Deploy. It runs `docker compose up -d --build`.
@@ -269,17 +259,22 @@ Docker/Portainer they come from the `.env` file (loaded via `env_file:` in
 
 ## Volumes
 
-The bot is **stateless** — it writes nothing at runtime, all output is stdout.
-The compose file ships with an *optional* bind mount to capture stdout/stderr
-to `./logs` on the host:
+The compose mounts the **repo directory** into the container:
 
 ```yaml
 volumes:
-  - ./logs:/var/log/grizzly
+  - .:/repo
 ```
 
-It's not required. Remove it if you'd rather have logs only in `docker compose
-logs`. If you use it, the `logs/` directory is created on the host automatically.
+The `.` on the left is *your clone of this repo*. Change it to wherever the repo
+actually lives, e.g.:
+
+```yaml
+volumes:
+  - /srv/grizzly/grizzly-sms-fluxer:/repo
+```
+
+That's the only volume — the bot is stateless, so there's nothing else to mount.
 
 ## Notes
 

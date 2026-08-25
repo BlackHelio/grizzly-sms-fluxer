@@ -6,16 +6,9 @@
 
 services:
   grizzly-bot:
-    # Build context = the directory holding the Dockerfile + bot.py +
-    # requirements.txt. Docker/Portainer need this to know where the repo files
-    # are. Defaults to the current directory (where docker-compose.yml lives).
-    # Override with an env var if you run from elsewhere, e.g.:
-    #   export REPO_DIR=/srv/grizzly/grizzly-sms-fluxer
-    #   docker compose up -d --build
+    # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
     build:
-      context: ${REPO_DIR:-.}
       dockerfile: Dockerfile
-
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
@@ -24,11 +17,12 @@ services:
     env_file:
       - .env
 
-    # OPTIONAL: mount a host directory to capture logs.
-    # The bot is stateless and writes nothing at runtime other than stdout,
-    # so this volume is not required — remove it if you don't need it.
+    # Mount the repo directory into the container.
+    # This path defaults to the folder this file lives in. Change the left side
+    # to wherever your clone of this repo actually lives, e.g.:
+    #   - /srv/grizzly/grizzly-sms-fluxer:/repo
     volumes:
-      - ./logs:/var/log/grizzly
+      - .:/repo
 
     # --- ALTERNATIVE to env_file: uncomment these three and DELETE the env_file: block above.
     # Do NOT use both env_file and environment together.
