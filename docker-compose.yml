@@ -1,26 +1,33 @@
 # Grizzly SMS Fluxer Bot
 #
-# Config comes from config.json, which sits next to bot.py. In Docker the repo
-# is mounted into the container, so config.json lands beside bot.py (see the
-# mount below). Fill in the three values in config.json, then:
+# Config comes from config.json, which sits next to bot.py. Fill in the three
+# values in config.json, then:
 #   docker compose up -d --build
 #
+# The build uses the Dockerfile in this same folder. In Portainer's inline
+# editor the build context is Portainer's own stack folder (which has no
+# Dockerfile), so either:
+#   - deploy the stack by pointing Portainer at this compose file on disk, or
+#   - set build.context to the absolute repo path (see the note below).
 services:
   grizzly-bot:
     # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
     build:
       dockerfile: Dockerfile
+      # Uncomment and set this to the absolute repo path when the build context
+      # (Portainer's stack folder) does NOT contain the Dockerfile:
+      #   context: /srv/grizzly-sms-fluxer
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
 
     # Mount the repo directory into the container.
     # This path defaults to the folder this file lives in. Change the left side
-    # to wherever your clone of this repo actually lives, e.g.:
-    #   - /srv/grizzly/grizzly-sms-fluxer:/repo
+    # to wherever your clone of this repo actually lives, e.g. /srv/grizzly-sms-fluxer:
+    #   - /srv/grizzly-sms-fluxer:/repo
     volumes:
       - .:/repo
       # Mount config.json (which lives beside bot.py) to where bot.py reads it.
       # If you put config.json somewhere other than the repo dir, point here at
-      # it, e.g. - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json
+      # it, e.g. - /srv/grizzly-sms-fluxer/config.json:/app/config.json
       - ./config.json:/app/config.json
