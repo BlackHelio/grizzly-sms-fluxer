@@ -103,15 +103,33 @@ That's it — the bot runs as `grizzly-bot`, with all of its config coming from
 
 ## The Compose File 📋
 
-Copy/paste this directly into `docker-compose.yml`, then `docker compose
-up -d --build` from this same directory. Secrets come from `.env`; the three
-inline `environment:` values below are **optional** — either use `.env` (recommended)
-or replace them with your real credentials and drop `env_file:`.
+The real, up-to-date compose file lives in the repo at `docker-compose.yml` —
+you don't need to create it manually; the Quick start and Portainer deploy both
+use it. It's shown here for reference so you can see what gets built.
+
+The one part that matters outside the repo is the **build context**
+(`build: context:` in the file) — it tells Docker / Portainer *where the repo
+files are*. It defaults to the current directory (`.`), i.e. the folder holding
+`docker-compose.yml`. If you keep the repo somewhere other than where you run
+`docker compose`, override it via the `REPO_DIR` env var:
+
+```bash
+export REPO_DIR=/srv/grizzly/grizzly-sms-fluxer
+docker compose up -d --build
+```
+
+If you're deploying through Portainer (see below), copy/paste this block in —
+it's the only place the file needs to be reproduced, and you'll want to set
+`build: context` to your repo path there:
 
 ```yaml
 services:
   grizzly-bot:
-    build: .
+    # build context = directory holding the Dockerfile + bot.py + requirements.txt
+    build:
+      context: ${REPO_DIR:-.}
+      dockerfile: Dockerfile
+
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
@@ -157,8 +175,14 @@ them against the cloned repo folder. `.env` is loaded the same way; nothing to
 paste.
 
 **B — Portainer "Compose" deploy.** Portainer can deploy a Compose file from
-a directory instead of a bare stack. Point it at the repo folder and it runs
-`docker compose up -d --build` for you.
+a directory instead of a bare stack. To deploy through it:
+
+1. Clone the repo (Portainer needs the actual files to build from).
+2. Point the compose at them — set `build: context` to the repo path (or use
+   the `REPO_DIR` env var; see `The Compose File` above).
+3. Paste the compose block from `The Compose File` into Portainer's compose
+   editor and fill in the three secrets in `.env`.
+4. Deploy. It runs `docker compose up -d --build`.
 
 > **Note:** the legacy Swarm **stack** deploy in Portainer does **not**
 > support `env_file`, so secrets won't load there. Use method A, or Portainer's

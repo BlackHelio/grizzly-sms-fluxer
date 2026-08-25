@@ -6,7 +6,16 @@
 
 services:
   grizzly-bot:
-    build: .
+    # Build context = the directory holding the Dockerfile + bot.py +
+    # requirements.txt. Docker/Portainer need this to know where the repo files
+    # are. Defaults to the current directory (where docker-compose.yml lives).
+    # Override with an env var if you run from elsewhere, e.g.:
+    #   export REPO_DIR=/srv/grizzly/grizzly-sms-fluxer
+    #   docker compose up -d --build
+    build:
+      context: ${REPO_DIR:-.}
+      dockerfile: Dockerfile
+
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
