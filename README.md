@@ -77,31 +77,37 @@ amounts starting from 50 USD.
 
 ## Quick start (Docker) ⚡
 
-Secrets live in a `.env` file (git-ignored) that the compose loads via
-`env_file:` — never hardcoded into the compose.
+Clone the repo, create `.env`, and go. Everything the bot needs is built locally
+from these files — nothing is fetched from a registry.
 
 ```bash
-# 1. Create your .env from the example and fill in your values
-cp .env.example .env
-$EDITOR .env            # replace the three REPLACE_WITH_… values
+# 1. Get the code
+mkdir -p ~/srv && cd ~/srv
+git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
+cd grizzly-sms-fluxer
 
-# 2. Build + start (detach)
+# 2. Create your .env from the example and fill in the three real values
+cp .env.example .env
+$EDITOR .env
+
+# 3. Build + start (detach)
 docker compose up -d --build
 
-# 3. Watch logs, stop, update
+# 4. Watch logs, stop, update
 docker compose logs -f grizzly-bot
 docker compose down
-# (next update: git pull && docker compose up -d --build)
+# next update: git pull && docker compose up -d --build
 ```
 
 That's it — the bot runs as `grizzly-bot`, with all of its config coming from
-the `environment:` section of `docker-compose.yml`, sourced from your `.env`.
+`.env` via `env_file:` in `docker-compose.yml`.
 
 ## The Compose File 📋
 
 Copy/paste this directly into `docker-compose.yml`, then `docker compose
-up -d --build` from this same directory. Everything real lives in `.env`; the
-compose only points at it.
+up -d --build` from this same directory. Secrets come from `.env`; the three
+inline `environment:` values below are **optional** — either use `.env` (recommended)
+or replace them with your real credentials and drop `env_file:`.
 
 ```yaml
 services:
@@ -110,9 +116,34 @@ services:
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
-    # secrets + config loaded from .env (git-ignored)
+    # secrets + config loaded from .env (git-ignored) — recommended
     env_file:
       - .env
+    # --- OPTIONAL: instead of .env, uncomment these three and remove env_file ---
+    # environment:
+    #   - GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
+    #   - FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
+    #   - FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
+```
+
+## Credentials (env) 📋
+
+The bot reads all of its config from the environment. In Docker/Portainer that
+comes from the `.env` file (see `env_file:` above). Copy this block to `.env`,
+fill in the three real values, and leave the rest at their defaults.
+
+```
+GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
+FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
+FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
+GRIZZLY_PREFIX=!grizzly
+GRIZZLY_DEFAULT_COUNTRY=
+GRIZZLY_MAX_PRICE=999
+THREADS=2
+POLL_INTERVAL=1.0
+REQUEST_TIMEOUT_SECONDS=10
+MAX_REQUEST_INTERVAL=5
+LOG_LEVEL=INFO
 ```
 
 ## Deploying in Portainer 🐳
@@ -172,29 +203,6 @@ docker compose up -d --build
 
 (The compose file is identical either way — `build: .` always builds from
 what's checked out.)
-
-## The Compose File 📋
-
-Copy/paste this directly into `docker-compose.yml`. Replace the three
-`REPLACE_WITH_…` values with your real credentials, then `docker compose
-up -d --build` from this same directory.
-
-```yaml
-services:
-  grizzly-bot:
-    build: .
-    image: grizzly-sms-fluxer:latest
-    container_name: grizzly-bot
-    restart: unless-stopped
-    environment:
-      # --- replace these three with your real values ---
-      - GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
-      - FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
-      - FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
-      # --- optional ---
-      - GRIZZLY_PREFIX=!grizzly
-      - LOG_LEVEL=INFO
-```
 
 ## Quick start (bare)
 
