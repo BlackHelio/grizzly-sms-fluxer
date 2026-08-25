@@ -112,7 +112,7 @@ python bot.py
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the values.
+Create a `.env` file in this directory and fill in the values below.
 
 | Variable | Required | Description |
 | --- | --- | --- |
@@ -127,13 +127,6 @@ Copy `.env.example` to `.env` and fill in the values.
 | `REQUEST_TIMEOUT_SECONDS` | no | HTTP timeout (default 10) |
 | `MAX_REQUEST_INTERVAL` | no | Max pause on HTTP error (default 5) |
 | `LOG_LEVEL` | no | `INFO` or `DEBUG` |
-
-## Tests
-
-```bash
-uv pip install pytest
-python -m pytest -q
-```
 
 ## Notes
 

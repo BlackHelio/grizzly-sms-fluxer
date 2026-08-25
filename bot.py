@@ -509,11 +509,14 @@ class GrizzlyBot:
         await self._safe_post(f"💰 Current balance: `{raw}`")
 
     async def _safe_post(self, text: str) -> None:
-        """Post to the channel, recovering from a closed bot connection."""
+        """Post to the channel, recovering from a closed bot connection.
+
+        The original command's ctx is gone once a thread completes, so we post
+        by channel ID: fetch the channel and call its ``send``.
+        """
         try:
-            await self.bot.send_message(
-                self.config.fluxer_channel_id, content=text
-            )
+            channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
+            await channel.send(content=text)
         except Exception as e:  # noqa: BLE001 — never crash the thread on a post
             LOG.warning("post to channel failed: %s", e)
 
