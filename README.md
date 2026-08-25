@@ -117,6 +117,38 @@ That folder holds the generated compose file and stack metadata. The bot writes 
 > The Compose file uses standard `docker build` syntax, so it works both as a
 > Portainer stack and with plain `docker compose up -d --build`.
 
+### Where the image comes from
+
+`docker-compose.yml` builds the image **locally from the Dockerfile in the
+repo** (`build: .`) — it does **not** pull anything from Docker Hub, GitHub
+Packages, or any other registry. The three things Docker needs are:
+
+1. The `Dockerfile`
+2. `bot.py` and `requirements.txt` (sent as the build context)
+3. The `docker-compose.yml` itself
+
+…and they're all in this repo. That's why you deploy against the **cloned
+repo** (the directory holding `Dockerfile` + `bot.py`), not a bare image name.
+
+```yaml
+build: .          # build: ./ -> context = this directory
+image: grizzly-sms-fluxer:latest
+```
+
+**When you host this on GitHub in the future:** same behavior — Docker still
+builds locally from the cloned repo. The Dockerfile isn't shipped to a
+registry, so GitHub (or Docker Hub) never needs to host the image for you. The
+only change is the clone URL:
+
+```bash
+git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
+cd grizzly-sms-fluxer
+docker compose up -d --build
+```
+
+(You'd be cloning from GitHub instead of Forgejo, but the compose file is
+identical — `build: .` always builds from what's checked out.)
+
 ## Quick start (bare)
 
 Prefer to run it on your host?
