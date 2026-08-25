@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py .
 
-# The bot reads its config from the environment (see .env).
-# Credentials are provided at runtime, never baked into the image.
+# Config is provided at runtime by mounting config.json into the container
+# (see docker-compose.yml). It is git-ignored, so credentials are never baked
+# into the image.
 CMD ["python", "bot.py"]

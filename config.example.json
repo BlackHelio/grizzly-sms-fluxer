@@ -1,0 +1,14 @@
+{
+    "grizzly_api_key": "REPLACE_WITH_YOUR_GRIZZLY_API_KEY",
+    "fluxer_token": "REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN",
+    "fluxer_channel_id": "REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID",
+    "grizzly_crypto_wallet_url": "https://api.grizzlysms.com/public/crypto/wallet",
+    "grizzly_prefix": "!grizzly",
+    "grizzly_default_country": "",
+    "grizzly_max_price": "999",
+    "threads": 2,
+    "poll_interval": 1.0,
+    "request_timeout_seconds": 10.0,
+    "max_request_interval": 5.0,
+    "log_level": "INFO"
+}

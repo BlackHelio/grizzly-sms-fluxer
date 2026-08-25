@@ -61,45 +61,40 @@ import requests
 from fluxer import Bot, Intents
 
 LOG = logging.getLogger("grizzly-fluxer")
-GRIZZLY_API_URL = os.environ.get(
-    "GRIZZLY_API_URL", "https://api.grizzlysms.com/stubs/handler_api.php"
-)
-GRIZZLY_CRYPTO_WALLET_URL = os.environ.get(
-    "GRIZZLY_CRYPTO_WALLET_URL",
-    "https://api.grizzlysms.com/public/crypto/wallet",
-)
+
+# Where the bot looks for its config. In Docker/Portainer this is the file
+# mounted at /app/config.json (see docker-compose.yml). The path is editable.
+CONFIG_PATH = "/app/config.json"
+
+# Built-in defaults. Any key omitted from the config file falls back to this,
+# so a minimal config file only needs the three required values.
+DEFAULT_CONFIG = {
+    "grizzly_api_key": "",
+    "fluxer_token": "",
+    "fluxer_channel_id": "",
+    "grizzly_api_url": "https://api.grizzlysms.com/stubs/handler_api.php",
+    "grizzly_crypto_wallet_url": "https://api.grizzlysms.com/public/crypto/wallet",
+    "grizzly_prefix": "!grizzly",
+    "grizzly_default_country": "",
+    "grizzly_max_price": "999",
+    "threads": 2,
+    "poll_interval": 1.0,
+    "request_timeout_seconds": 10.0,
+    "max_request_interval": 5.0,
+    "log_level": "INFO",
+}
 
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-def _env_required(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise ValueError(f"{name} is required")
-    return value
-
-
-def _env_int(name: str, minimum: int = 1) -> int:
-    value = int(os.environ.get(name, minimum))
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}")
-    return value
-
-
-def _env_float(name: str, minimum: float = 0.1) -> float:
-    value = float(os.environ.get(name, minimum))
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}")
-    return value
-
-
 @dataclass(frozen=True)
 class Config:
     grizzly_api_key: str
     fluxer_token: str
     fluxer_channel_id: str
     grizzly_api_url: str
+    grizzly_crypto_wallet_url: str
     poll_interval: float
     request_timeout: float
     max_request_interval: float
@@ -108,13 +103,26 @@ class Config:
     command_name: str = "grizzly"
     default_country: str = ""
     max_price_default: str = "999"
+    log_level: str = "INFO"
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_file(cls, path: str = CONFIG_PATH) -> "Config":
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"config file not found: {path}")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                user_config = json.load(fh)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"config file is not valid JSON: {e}") from e
+        if not isinstance(user_config, dict):
+            raise ValueError("config file must contain a JSON object")
+
+        merged = {**DEFAULT_CONFIG, **user_config}
+
         # fluxer matches on command_prefix + command_name. Parse GRIZZLY_PREFIX
         # (default "!grizzly"): leading punctuation is the prefix, the rest is
         # the command name. Handles both "!" + "grizzly" and "prefix name" forms.
-        grizzly_prefix = os.environ.get("GRIZZLY_PREFIX", "!grizzly").strip() or "!grizzly"
+        grizzly_prefix = str(merged.get("grizzly_prefix") or "!grizzly").strip()
         if " " in grizzly_prefix:
             command_prefix, command_name = grizzly_prefix.split(None, 1)
         else:
@@ -122,20 +130,32 @@ class Config:
             command_prefix = grizzly_prefix[: len(grizzly_prefix) - len(stripped)] or "!"
             command_name = stripped or "grizzly"
         command_name = command_name.strip(".,;:@") or "grizzly"
-        return cls(
-            grizzly_api_key=_env_required("GRIZZLY_API_KEY"),
-            fluxer_token=_env_required("FLUXER_TOKEN"),
-            fluxer_channel_id=_env_required("FLUXER_CHANNEL_ID"),
-            command_prefix=command_prefix,
-            command_name=command_name,
-            grizzly_api_url=os.environ.get("GRIZZLY_API_URL", GRIZZLY_API_URL),
-            poll_interval=_env_float("POLL_INTERVAL", 1.0),
-            request_timeout=_env_float("REQUEST_TIMEOUT_SECONDS", 10.0),
-            max_request_interval=_env_float("MAX_REQUEST_INTERVAL", 5.0),
-            workers=_env_int("THREADS", 2),
-            default_country=os.environ.get("GRIZZLY_DEFAULT_COUNTRY", ""),
-            max_price_default=os.environ.get("GRIZZLY_MAX_PRICE", "999"),
-        )
+
+        try:
+            cfg = cls(
+                grizzly_api_key=str(merged["grizzly_api_key"]).strip(),
+                fluxer_token=str(merged["fluxer_token"]).strip(),
+                fluxer_channel_id=str(merged["fluxer_channel_id"]).strip(),
+                grizzly_api_url=str(merged["grizzly_api_url"]),
+                grizzly_crypto_wallet_url=str(merged["grizzly_crypto_wallet_url"]),
+                command_prefix=command_prefix,
+                command_name=command_name,
+                default_country=str(merged["grizzly_default_country"]),
+                max_price_default=str(merged["grizzly_max_price"]),
+                poll_interval=float(merged["poll_interval"]),
+                request_timeout=float(merged["request_timeout_seconds"]),
+                max_request_interval=float(merged["max_request_interval"]),
+                workers=int(merged["threads"]),
+                log_level=str(merged["log_level"]),
+            )
+        except (ValueError, TypeError) as e:
+            raise ValueError(f"invalid config file value: {e}") from e
+
+        missing = [k for k in ("grizzly_api_key", "fluxer_token", "fluxer_channel_id")
+                   if not getattr(cfg, k)]
+        if missing:
+            raise ValueError(f"missing required config values: {', '.join(missing)}")
+        return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -150,9 +170,11 @@ class GrizzlyClient:
     JSON (``getPrices``/``getServicesList``/``getCountries``).
     """
 
-    def __init__(self, api_key: str, api_url: str, timeout: float):
+    def __init__(self, api_key: str, api_url: str, timeout: float,
+                 crypto_wallet_url: str = DEFAULT_CONFIG["grizzly_crypto_wallet_url"]):
         self.api_key = api_key
         self.api_url = api_url
+        self.crypto_wallet_url = crypto_wallet_url
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "grizzly-sms-fluxer/2.0"})
@@ -288,7 +310,7 @@ class GrizzlyClient:
     def get_crypto_wallet(self, coin: str = "usdt", network: str = "tron") -> str:
         """Return the top-up crypto address (e.g. ``TReiqL2AkD1euTgjX...``)."""
         params = {"api_key": self.api_key, "coin": coin, "network": network}
-        resp = self.session.get(GRIZZLY_CRYPTO_WALLET_URL, params=params,
+        resp = self.session.get(self.crypto_wallet_url, params=params,
                                 timeout=self.timeout)
         resp.raise_for_status()
         data = json.loads(resp.text)
@@ -357,7 +379,8 @@ class GrizzlyBot:
     def __init__(self, config: Config):
         self.config = config
         self.grizzly = GrizzlyClient(
-            config.grizzly_api_key, config.grizzly_api_url, config.request_timeout
+            config.grizzly_api_key, config.grizzly_api_url, config.request_timeout,
+            crypto_wallet_url=config.grizzly_crypto_wallet_url,
         )
         self.bot = Bot(command_prefix=config.command_prefix,
                        intents=Intents.default() | Intents.MESSAGE_CONTENT)
@@ -618,7 +641,7 @@ class GrizzlyBot:
         # Initialise the stop flag before the event loop starts.
         self._stop_requested = False
         logging.basicConfig(
-            level=os.environ.get("LOG_LEVEL", "INFO"),
+            level=config.log_level,
             format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
         )
         LOG.info("starting: default country=%s price=%s workers=%d",
@@ -646,7 +669,7 @@ class GrizzlyBot:
 # ---------------------------------------------------------------------------
 def main() -> int:
     try:
-        cfg = Config.from_env()
+        cfg = Config.from_file()
     except (ValueError, OSError) as exc:
         LOG.error("startup failed: %s", exc)
         return 2

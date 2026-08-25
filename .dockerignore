@@ -1,6 +1,9 @@
 # Environment files with secrets
 .env
 
+# Config files with secrets
+config.json
+
 # Python
 __pycache__/
 *.py[cod]

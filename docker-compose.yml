@@ -1,8 +1,10 @@
 # Grizzly SMS Fluxer Bot
 #
-# Secrets + config come from the .env file (env_file: below), git-ignored.
-# Copy .env.example -> .env, fill in the three values, then:
+# Config comes from a config.json file (mounted below). Copy
+# config.example.json -> config.json, fill in the three values, then:
 #   docker compose up -d --build
+#
+# The config file is git-ignored so secrets never hit the repo.
 
 services:
   grizzly-bot:
@@ -13,20 +15,14 @@ services:
     container_name: grizzly-bot
     restart: unless-stopped
 
-    # secrets + config loaded from .env (git-ignored) — recommended
-    env_file:
-      - .env
-
     # Mount the repo directory into the container.
     # This path defaults to the folder this file lives in. Change the left side
     # to wherever your clone of this repo actually lives, e.g.:
     #   - /srv/grizzly/grizzly-sms-fluxer:/repo
     volumes:
       - .:/repo
-
-    # --- ALTERNATIVE to env_file: uncomment these three and DELETE the env_file: block above.
-    # Do NOT use both env_file and environment together.
-    # environment:
-    #   - GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
-    #   - FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
-    #   - FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
+      # Mount your config file in. config.json is git-ignored; copy
+      # config.example.json -> config.json first and fill in the three secrets.
+      # If you put config.json somewhere other than the repo dir, point here at
+      # it, e.g. - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json
+      - ./config.json:/app/config.json
