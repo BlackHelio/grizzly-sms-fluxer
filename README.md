@@ -108,27 +108,36 @@ use it. It's shown here for reference so you can see what gets built.
 
 The two bits worth a look before you use it are the **`volumes:`** lines — one
 mounts the folder holding this repo in, the other mounts `config.json` in — and
-both path on the left are yours to change (see `Volumes` below). Copy/paste this
-block if you're deploying through Portainer, since that's the only place you
-need to reproduce the file:
+both paths are yours to change (see `Volumes` below). Copy/paste this block if
+you're deploying through Portainer, since that's the only place you need to
+reproduce the file:
 
 ```yaml
 services:
   grizzly-bot:
     # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
+    # build.context points at the repo root so Portainer can find the Dockerfile.
     build:
+      context: /srv/grizzly-sms-fluxer
       dockerfile: Dockerfile
 
     image: grizzly-sms-fluxer:latest
-    container_name: grizzly-bot
+    container_name: grizzly-sms-fluxer
     restart: unless-stopped
 
-    # Mount the repo directory + config.json into the container.
-    # Change the paths on the left to wherever your files actually live.
+    ports:
+      - "9098:9098"
+
+    # Absolute host paths (Portainer inline editor can't use "./" relative paths).
     volumes:
-      - .:/repo
-      - ./config.json:/app/config.json
+      - /srv/grizzly-sms-fluxer:/repo:ro
+      - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
 ```
+
+> Change the paths after `/srv/grizzly-sms-fluxer/...` if your repo lives elsewhere. The
+> `build.context` is the crucial fix for the classic Portainer error
+> *"failed to read dockerfile: open Dockerfile: no such file or directory"* —
+> without it, Portainer builds from its own empty stack folder.
 
 ## Config file (JSON) 📋
 
@@ -159,47 +168,45 @@ Two ways to deploy, same result.
 them against the cloned repo folder. `config.json` is mounted the same way;
 nothing to paste.
 
-**B — Portainer "Compose" deploy.** Portainer can deploy a Compose file from
-a directory instead of a bare stack. To deploy through it:
+**B — Portainer "Compose" / inline deploy (no clone needed).** Paste the whole
+compose file into Portainer's compose editor. Two absolute paths are already
+set — just edit the parts after `/srv/grizzly-sms-fluxer/...` if your repo is elsewhere:
 
-1. Clone the repo (Portainer needs the actual files to build from).
-2. In the compose, set the repo `volumes:` path to your repo folder — e.g.
-   `/srv/grizzly/grizzly-sms-fluxer:/repo` — where the clone lives.
-3. Edit `config.json` in that folder (placeholder values committed), and fill
-   in the three secrets.
+1. `build.context` → the folder holding the Dockerfile (the repo root). This is
+   the fix for *"failed to read dockerfile: open Dockerfile: no such file or
+   directory"* — Portainer otherwise builds from its own empty stack folder.
+2. `volumes` → absolute host paths so the container can reach the repo and
+   `config.json` (Portainer's inline editor can't use `./` relative paths).
+3. Edit `config.json` in that repo folder and fill in the three secrets.
 4. Deploy. It runs `docker compose up -d --build`.
 
 The **Stack base directory** field — at the top of the stack form — is where
-Portainer writes the compose and metadata. Set it to e.g.
-
-```
-/opt/portainer/stacks/grizzly-sms-fluxer
-```
-
-That folder holds the generated compose file and stack metadata. The bot writes
-nothing else at runtime — all output is stdout — so there is no data directory
-to manage inside the container.
+Portainer writes the compose and metadata. It can be left at the default; it
+only holds Portainer's generated compose + metadata, never bot data. The bot
+writes nothing at runtime — all output is stdout — so there is no data
+directory to manage inside the container.
 
 > The Compose file uses standard `docker build` syntax, so it works both as a
 > Portainer Compose stack and with plain `docker compose up -d --build`.
 
 ### Where the image comes from
 
-`docker-compose.yml` builds the image **locally from the Dockerfile in the
-repo** (`build:`) — it does **not** pull anything from Docker Hub, GitHub
-Packages, or any other registry. The three things Docker needs are:
+`docker-compose.yml` builds the image **locally from the Dockerfile** (`build:`)
+— it does **not** pull anything from Docker Hub, GitHub Packages, or any other
+registry. The three things Docker needs are:
 
 1. The `Dockerfile`
 2. `bot.py` and `requirements.txt` (sent as the build context)
 3. The `docker-compose.yml` itself
 
-…and they're all in this repo. That's why you deploy against the **cloned
-repo** (the directory holding `Dockerfile` + `bot.py`), not a bare image name.
+…and they're all in this repo. In the **inline Portainer deploy** the
+`build.context` path points Docker at those files on the host, so no clone is
+needed.
 
 **When you host this on GitHub in the future:** same behavior — Docker still
-builds locally from the cloned repo. The Dockerfile isn't shipped to a
-registry, so GitHub (or Docker Hub) never needs to host the image for you. The
-only change is the clone URL:
+builds locally. The Dockerfile isn't shipped to a registry, so GitHub (or
+Docker Hub) never needs to host the image for you. The only change is the clone
+URL (for option A):
 
 ```bash
 git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
@@ -208,7 +215,7 @@ docker compose up -d --build
 ```
 
 (The compose file is identical either way — `build:` always builds from
-what's checked out.)
+what's checked out. For inline Portainer just edit the paths.)
 
 ## Quick start (bare)
 
@@ -248,12 +255,13 @@ built-in defaults in the code, so you can leave them entirely alone. The
 
 ## Volumes
 
-Two bind mounts in the compose:
+Two bind mounts in the compose — both use **absolute host paths** (Portainer's
+inline editor can't use `./` relative paths):
 
 ```yaml
 volumes:
-  - .:/repo            # the repo directory (bot.py, Dockerfile, config.json)
-  - ./config.json:/app/config.json   # your config file
+  - /srv/grizzly-sms-fluxer:/repo:ro
+  - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
 ```
 
 The paths on the left are yours to change — point them at wherever your repo
@@ -261,8 +269,8 @@ folder and `config.json` actually live, e.g.:
 
 ```yaml
 volumes:
-  - /srv/grizzly/grizzly-sms-fluxer:/repo
-  - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json
+  - /srv/grizzly/grizzly-sms-fluxer:/repo:ro
+  - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json:ro
 ```
 
 That's the only volume — the bot is stateless, so there's nothing else to

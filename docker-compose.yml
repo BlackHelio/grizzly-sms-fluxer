@@ -4,30 +4,41 @@
 # values in config.json, then:
 #   docker compose up -d --build
 #
-# The build uses the Dockerfile in this same folder. In Portainer's inline
-# editor the build context is Portainer's own stack folder (which has no
-# Dockerfile), so either:
-#   - deploy the stack by pointing Portainer at this compose file on disk, or
-#   - set build.context to the absolute repo path (see the note below).
+# The build uses the Dockerfile + bot.py + requirements.txt in this repo.
+#
+# ==== Deploying in Portainer (paste the whole file into the compose editor) ====
+#
+# Two absolute paths are already set — CHANGE the parts after /srv/grizzly-sms-fluxer/...
+# if your repo lives somewhere else:
+#
+#   1. build.context   -> the folder holding the Dockerfile (the repo root).
+#      Portainer normally builds from its own empty stack folder, so this tells
+#      it where the Dockerfile actually is on the host. This is what fixes
+#      "failed to read dockerfile: open Dockerfile: no such file or directory".
+#
+#   2. volumes         -> absolute host paths to the repo. Mount the repo so the
+#      container can reach the code, and mount config.json where bot.py reads it
+#      (/app/config.json). Absolute host paths are used on purpose so they work
+#      in Portainer's inline editor (no "./" relative paths).
+#
+# NOTE: config.json must exist at /srv/grizzly-sms-fluxer/
+# and have valid content (edit the placeholder values in it before deploying).
+
 services:
   grizzly-bot:
-    # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
     build:
+      context: /srv/grizzly-sms-fluxer   # repo root (has Dockerfile)
       dockerfile: Dockerfile
-      # Uncomment and set this to the absolute repo path when the build context
-      # (Portainer's stack folder) does NOT contain the Dockerfile:
-      #   context: /srv/grizzly-sms-fluxer
-    image: grizzly-sms-fluxer:latest
-    container_name: grizzly-bot
-    restart: unless-stopped
 
-    # Mount the repo directory into the container.
-    # This path defaults to the folder this file lives in. Change the left side
-    # to wherever your clone of this repo actually lives, e.g. /srv/grizzly-sms-fluxer:
-    #   - /srv/grizzly-sms-fluxer:/repo
+    image: grizzly-sms-fluxer:latest
+    container_name: grizzly-sms-fluxer
+
+    restart: unless-stopped
+    ports:
+      - "9098:9098"
+
     volumes:
-      - .:/repo
-      # Mount config.json (which lives beside bot.py) to where bot.py reads it.
-      # If you put config.json somewhere other than the repo dir, point here at
-      # it, e.g. - /srv/grizzly-sms-fluxer/config.json:/app/config.json
-      - ./config.json:/app/config.json
+      # repo directory, mounted read-only (change left side if your repo is elsewhere)
+      - /srv/grizzly-sms-fluxer:/repo:ro
+      # bot's config file -> where bot.py reads it (/app/config.json)
+      - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
