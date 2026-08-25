@@ -82,7 +82,6 @@ from these files — nothing is fetched from a registry.
 
 ```bash
 # 1. Get the code
-mkdir -p ~/srv && cd ~/srv
 git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
 cd grizzly-sms-fluxer
 
@@ -116,10 +115,19 @@ services:
     image: grizzly-sms-fluxer:latest
     container_name: grizzly-bot
     restart: unless-stopped
+
     # secrets + config loaded from .env (git-ignored) — recommended
     env_file:
       - .env
-    # --- OPTIONAL: instead of .env, uncomment these three and remove env_file ---
+
+    # OPTIONAL: mount a host directory to capture logs.
+    # The bot is stateless and writes nothing at runtime other than stdout,
+    # so this volume is not required — remove it if you don't need it.
+    volumes:
+      - ./logs:/var/log/grizzly
+
+    # --- ALTERNATIVE to env_file: uncomment these three and DELETE the env_file: block above.
+    # Do NOT use both env_file and environment together.
     # environment:
     #   - GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
     #   - FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
@@ -130,20 +138,14 @@ services:
 
 The bot reads all of its config from the environment. In Docker/Portainer that
 comes from the `.env` file (see `env_file:` above). Copy this block to `.env`,
-fill in the three real values, and leave the rest at their defaults.
+fill in the **three required** values, and leave the rest as-is — every other
+variable has a sensible built-in default (see `Configuration` below), so you
+never need to touch them.
 
 ```
 GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
 FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
 FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
-GRIZZLY_PREFIX=!grizzly
-GRIZZLY_DEFAULT_COUNTRY=
-GRIZZLY_MAX_PRICE=999
-THREADS=2
-POLL_INTERVAL=1.0
-REQUEST_TIMEOUT_SECONDS=10
-MAX_REQUEST_INTERVAL=5
-LOG_LEVEL=INFO
 ```
 
 ## Deploying in Portainer 🐳
@@ -151,8 +153,8 @@ LOG_LEVEL=INFO
 Two ways to deploy, same result.
 
 **A — `docker compose` (recommended).** Same commands as the CLI, just run
-them against `~/srv/grizzly/grizzly-sms-fluxer/`. `.env` is loaded the same
-way; nothing to paste.
+them against the cloned repo folder. `.env` is loaded the same way; nothing to
+paste.
 
 **B — Portainer "Compose" deploy.** Portainer can deploy a Compose file from
 a directory instead of a bare stack. Point it at the repo folder and it runs
@@ -216,23 +218,44 @@ python bot.py
 
 ## Configuration
 
-The bot reads all of these from the environment. In Docker/Portainer they come from
-the `.env` file (loaded via `env_file:` in `docker-compose.yml`); in the bare
-section they're `export`ed before `python bot.py`.
+Only **three** variables are needed to run the bot — the rest have sensible
+built-in defaults in the code, so you can leave them entirely alone. In
+Docker/Portainer they come from the `.env` file (loaded via `env_file:` in
+`docker-compose.yml`); in the bare section they're `export`ed before
+`python bot.py`.
 
-| Variable | Required | Description |
-| --- | --- | --- |
-| `GRIZZLY_API_KEY` | yes | Grizzly SMS API key |
-| `FLUXER_TOKEN` | yes | Fluxer bot token |
-| `FLUXER_CHANNEL_ID` | yes | Fluxer text channel for commands + results |
-| `GRIZZLY_PREFIX` | no | Command prefix (default `!grizzly`) |
-| `GRIZZLY_DEFAULT_COUNTRY` | no | Default country code |
-| `GRIZZLY_MAX_PRICE` | no | Default price cap |
-| `THREADS` | no | Background pollers (default 2) |
-| `POLL_INTERVAL` | no | Seconds between Grizzly polls (default 1.0) |
-| `REQUEST_TIMEOUT_SECONDS` | no | HTTP timeout (default 10) |
-| `MAX_REQUEST_INTERVAL` | no | Max pause on HTTP error (default 5) |
-| `LOG_LEVEL` | no | `INFO` or `DEBUG` |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `GRIZZLY_API_KEY` | yes | — | Grizzly SMS API key |
+| `FLUXER_TOKEN` | yes | — | Fluxer bot token |
+| `FLUXER_CHANNEL_ID` | yes | — | Fluxer text channel for commands + results |
+| `GRIZZLY_PREFIX` | no | `!grizzly` | Command prefix |
+| `GRIZZLY_API_URL` | no | Grizzly default | Override the Grizzly API endpoint |
+| `GRIZZLY_CRYPTO_WALLET_URL` | no | Grizzly default | Override the crypto wallet endpoint |
+| `GRIZZLY_DEFAULT_COUNTRY` | no | none | Default country code |
+| `GRIZZLY_MAX_PRICE` | no | `999` | Default price cap |
+| `THREADS` | no | `2` | Background pollers (concurrent requests) |
+| `POLL_INTERVAL` | no | `1.0` | Seconds between Grizzly polls |
+| `REQUEST_TIMEOUT_SECONDS` | no | `10` | HTTP timeout |
+| `MAX_REQUEST_INTERVAL` | no | `5` | Max pause after an HTTP error |
+| `LOG_LEVEL` | no | `INFO` | `INFO` or `DEBUG` |
+
+> You only need to fill in the first three. The others are listed here for
+> reference; leave them commented out unless you have a reason to override.
+
+## Volumes
+
+The bot is **stateless** — it writes nothing at runtime, all output is stdout.
+The compose file ships with an *optional* bind mount to capture stdout/stderr
+to `./logs` on the host:
+
+```yaml
+volumes:
+  - ./logs:/var/log/grizzly
+```
+
+It's not required. Remove it if you'd rather have logs only in `docker compose
+logs`. If you use it, the `logs/` directory is created on the host automatically.
 
 ## Notes
 
