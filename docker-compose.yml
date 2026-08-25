@@ -1,20 +1,24 @@
 # Grizzly SMS Fluxer Bot
 #
-# Deploy in one step:
-#   1. Create a .env file with GRIZZLY_API_KEY, FLUXER_TOKEN, FLUXER_CHANNEL_ID
-#   2. Edit .env and fill in GRIZZLY_API_KEY, FLUXER_TOKEN, FLUXER_CHANNEL_ID
-#   3. docker compose up -d
+# Deploy in Portainer as a stack:
+#   1. Stacks -> Add stack (Compose v2) -> Build
+#   2. Paste this file (or point the build context at the cloned repo)
+#   3. In the "Environment variables" section set:
+#        GRIZZLY_API_KEY
+#        FLUXER_TOKEN
+#        FLUXER_CHANNEL_ID
+#   4. Deploy
 #
-# The bot reads its config from .env (see "env_file" below) and from
-# environment variables. Secrets are provided at runtime — never committed.
+# Secrets are injected at deploy time via the table above.
 
 services:
   grizzly-bot:
     build: .
     image: grizzly-sms-fluxer:latest
-    container_name: grizzly-sms-fluxer
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
+      - GRIZZLY_API_KEY=${GRIZZLY_API_KEY:?set GRIZZLY_API_KEY above}
+      - FLUXER_TOKEN=${FLUXER_TOKEN:?set FLUXER_TOKEN above}
+      - FLUXER_CHANNEL_ID=${FLUXER_CHANNEL_ID:?set FLUXER_CHANNEL_ID above}
+      - GRIZZLY_PREFIX=${GRIZZLY_PREFIX:-!grizzly}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
