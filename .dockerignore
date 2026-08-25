@@ -1,0 +1,27 @@
+# Environment files with secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local secrets / config
+*.local
+
+# Git
+.git/
+.gitignore
+
+# Docker (don't copy host compose file into image)
+docker-compose.yml
+.dockerignore
+Dockerfile
+
+# Obsidian / editor
+.obsidian/

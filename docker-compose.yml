@@ -1,0 +1,20 @@
+# Grizzly SMS Fluxer Bot
+#
+# Deploy in one step:
+#   1. cp .env.example .env
+#   2. Edit .env and fill in GRIZZLY_API_KEY, FLUXER_TOKEN, FLUXER_CHANNEL_ID
+#   3. docker compose up -d
+#
+# The bot reads its config from .env (see "env_file" below) and from
+# environment variables. Secrets are provided at runtime — never committed.
+
+services:
+  grizzly-bot:
+    build: .
+    image: grizzly-sms-fluxer:latest
+    container_name: grizzly-sms-fluxer
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
