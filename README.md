@@ -130,11 +130,6 @@ Packages, or any other registry. The three things Docker needs are:
 …and they're all in this repo. That's why you deploy against the **cloned
 repo** (the directory holding `Dockerfile` + `bot.py`), not a bare image name.
 
-```yaml
-build: .          # build: ./ -> context = this directory
-image: grizzly-sms-fluxer:latest
-```
-
 **When you host this on GitHub in the future:** same behavior — Docker still
 builds locally from the cloned repo. The Dockerfile isn't shipped to a
 registry, so GitHub (or Docker Hub) never needs to host the image for you. The
@@ -146,8 +141,31 @@ cd grizzly-sms-fluxer
 docker compose up -d --build
 ```
 
-(You'd be cloning from GitHub instead of Forgejo, but the compose file is
-identical — `build: .` always builds from what's checked out.)
+(The compose file is identical either way — `build: .` always builds from
+what's checked out.)
+
+## The Compose File 📋
+
+Copy/paste this directly into `docker-compose.yml`. Replace the three
+`REPLACE_WITH_…` values with your real credentials, then `docker compose
+up -d --build` from this same directory.
+
+```yaml
+services:
+  grizzly-bot:
+    build: .
+    image: grizzly-sms-fluxer:latest
+    container_name: grizzly-bot
+    restart: unless-stopped
+    environment:
+      # --- replace these three with your real values ---
+      - GRIZZLY_API_KEY=REPLACE_WITH_YOUR_GRIZZLY_API_KEY
+      - FLUXER_TOKEN=REPLACE_WITH_YOUR_FLUXER_BOT_TOKEN
+      - FLUXER_CHANNEL_ID=REPLACE_WITH_YOUR_FLUXER_CHANNEL_ID
+      # --- optional ---
+      - GRIZZLY_PREFIX=!grizzly
+      - LOG_LEVEL=INFO
+```
 
 ## Quick start (bare)
 
