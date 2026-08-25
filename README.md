@@ -81,8 +81,7 @@ The fastest way to run this is Compose — build the image, drop in a `.env`, an
 go:
 
 ```bash
-# 1. Create your env from the template
-cp .env.example .env
+# 1. Create your env from the documented variables below
 nano .env            # fill in the three values below
 
 # 2. Build + start (detach)
