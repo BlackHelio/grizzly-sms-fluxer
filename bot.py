@@ -866,6 +866,10 @@ class GrizzlyBot:
             country=acquisition.country, service=acquisition.service,
             phone_number=acquisition.phone_number,
         )
+        # The number was paid for at `fallback_price`; carry it onto the
+        # monitor result so every feedback path (timed-out, code, no-code)
+        # can report the real amount spent.
+        monitor.cost = fallback_price
         # Drop the registration now the number is done.
         with self._active_lock:
             self._active.pop(acquisition.activation_id, None)
@@ -921,7 +925,7 @@ class GrizzlyBot:
                 f"❌ **Timed out** for `{acquisition.service}` "
                 f"(id `{acquisition.activation_id}`): no code within "
                 f"{self.config.sms_timeout_seconds:.0f}s — auto-cancelled "
-                f"to save balance. (polled {acquisition.poll_count} time(s))"
+                f"to save balance. (cost `{acquisition.cost:.2f}`, polled {acquisition.poll_count} time(s))"
             )
         elif acquisition.code is not None:
             await self._safe_post(
@@ -931,7 +935,7 @@ class GrizzlyBot:
                 f"Phone: `{acquisition.phone_number}\\n"
                 f"Code: `{acquisition.code}`\\n"
                 + (f"SMS: `{acquisition.sms}\\n" if acquisition.sms else "")
-                + f"(polled {acquisition.poll_count} time(s))"
+                + f"Cost: `{acquisition.cost:.2f}`, polled {acquisition.poll_count} time(s))"
             )
         else:
             await self._safe_post(
