@@ -72,17 +72,20 @@ amounts starting from 50 USD.
 
 ## Grizzly SMS API
 
-- Endpoint: `https://api.grizzlysms.com/stubs/handler_api.php` (GET)
-- Required params: `api_key`, `action`, `service`, `country`, `maxPrice`
-- Success: `ACCESS_NUMBER:<activation_id>:<phone_number>`; otherwise `NO_NUMBERS`
-- Docs: <https://grizzlysms.com/docs> (also <https://grizzlysms.com/docs-old>)
-- Top-up (crypto wallet): `https://api.grizzlysms.com/public/crypto/wallet?api_key=$api_key&coin=usdt&network=tron`
-  (GET) → `{"wallet_address": "..."`. `coin`/`network` optional (defaults USDT/Tron).
+| | |
+| --- | --- |
+| Endpoint | `https://api.grizzlysms.com/stubs/handler_api.php` (GET) |
+| Required params | `api_key`, `action`, `service`, `country`, `maxPrice` |
+| Number success | `ACCESS_NUMBER:<activation_id>:<phone_number>`; otherwise `NO_NUMBERS` |
+| Countries shape | `getCountries` → `{ "<code>": { "id", "eng" }, … }` (a dict, not an array) |
+| Docs | <https://grizzlysms.com/docs> (also <https://grizzlysms.com/docs-old>) |
+| Top-up (crypto wallet) | `https://api.grizzlysms.com/public/crypto/wallet?api_key=$api_key&coin=usdt&network=tron` (GET) → `{ "wallet_address": "…" }`. `coin`/`network` optional (defaults USDT/Tron). |
 
-## Quick start (Docker) ⚡
+## Deploying (Docker)
 
-Clone the repo, create `config.json`, and go. Everything the bot needs is built
-locally from these files — nothing is fetched from a registry.
+Deploy with plain `docker compose` — the file `docker-compose.yml` in this repo
+builds the image locally from the `Dockerfile`. Nothing is fetched from a
+registry.
 
 ```bash
 # 1. Get the code
@@ -101,50 +104,17 @@ docker compose down
 # next update: git pull && docker compose up -d --build
 ```
 
-That's it — the bot runs as `grizzly-bot`, with all of its config coming from
-`config.json`, which `docker-compose.yml` mounts into the container.
+`config.json` is mounted into the container (see the `volumes:` block in
+`docker-compose.yml`) so credentials are never baked into the image. Change the
+paths in `docker-compose.yml` if your repo lives somewhere other than
+`/srv/grizzly-sms-fluxer`.
 
-## The Compose File 📋
+## Configuration
 
-The real, up-to-date compose file lives in the repo at `docker-compose.yml` —
-you don't need to create it manually; the Quick start uses it. It's shown here
-for reference so you can see what gets built.
-
-The two bits worth a look are the **`volumes:`** lines — one mounts the folder
-holding this repo in, the other mounts `config.json` in — and both paths are
-yours to change (see `Volumes` below):
-
-```yaml
-services:
-  grizzly-bot:
-    # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
-    build:
-      context: /srv/grizzly-sms-fluxer
-      dockerfile: Dockerfile
-
-    image: grizzly-sms-fluxer:latest
-    container_name: grizzly-sms-fluxer
-    restart: unless-stopped
-
-    ports:
-      - "9098:9098"
-
-    # Absolute host paths.
-    volumes:
-      - /srv/grizzly-sms-fluxer:/repo:ro
-      - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
-```
-
-> Change the paths after `/srv/grizzly-sms-fluxer/...` if your repo lives elsewhere.
-
-## Config file (JSON) 📋
-
-The bot reads **all** of its config from a JSON file — `config.json` mounted
-from the repo (see the `volumes:` above). `config.json`
-is committed with placeholder values — edit it in place, fill in the
-**three required** values, and leave the rest as they are: every other key has a
-sensible built-in default (see `Configuration` below), so you never need to
-touch them.
+Only **three** keys are needed to run the bot — the rest have sensible
+built-in defaults in the code, so you can leave them entirely alone. The
+`config.json` file lives in the repo, mounted into the container by
+`docker-compose.yml`.
 
 ```json
 {
@@ -157,49 +127,6 @@ touch them.
 A minimal file only needs the three required keys; anything you omit falls back
 to the default. Edit in place — the placeholder values are committed, so fill
 in real secrets before deploying.
-
-## Where the image comes from
-
-`docker-compose.yml` builds the image **locally from the Dockerfile** (`build:`)
-— it does **not** pull anything from Docker Hub, GitHub Packages, or any other
-registry. The three things Docker needs are:
-
-1. The `Dockerfile`
-2. `bot.py` and `requirements.txt` (sent as the build context)
-3. The `docker-compose.yml` itself
-
-…and they're all in this repo.
-
-**When you host this on GitHub in the future:** same behavior — Docker still
-builds locally. The Dockerfile isn't shipped to a registry, so GitHub (or
-Docker Hub) never needs to host the image for you. The only change is the clone
-URL (for the quick start):
-
-```bash
-git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
-cd grizzly-sms-fluxer
-docker compose up -d --build
-```
-
-(The compose file is identical either way — `build:` always builds from
-what's checked out.)
-
-## Quick start (bare)
-
-Prefer to run it on your host? Edit the committed `config.json` in place, fill
-in the three values, and go.
-
-```bash
-$EDITOR config.json
-python bot.py
-```
-
-## Configuration
-
-Only **three** keys are needed to run the bot — the rest have sensible
-built-in defaults in the code, so you can leave them entirely alone. The
-`config.json` file lives in the repo, mounted into the container by
-`docker-compose.yml`.
 
 || Key | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -219,28 +146,6 @@ built-in defaults in the code, so you can leave them entirely alone. The
 
 > You only need to fill in the first three. The others are listed here for
 > reference; leave them at their defaults unless you have a reason to override.
-
-## Volumes
-
-Two bind mounts in the compose — both use **absolute host paths**:
-
-```yaml
-volumes:
-  - /srv/grizzly-sms-fluxer:/repo:ro
-  - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
-```
-
-The paths on the left are yours to change — point them at wherever your repo
-folder and `config.json` actually live, e.g.:
-
-```yaml
-volumes:
-  - /srv/grizzly/grizzly-sms-fluxer:/repo:ro
-  - /srv/grizzly/grizzly-sms-fluxer/config.json:/app/config.json:ro
-```
-
-That's the only volume — the bot is stateless, so there's nothing else to
-mount.
 
 ## Notes
 
