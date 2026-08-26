@@ -1,49 +1,53 @@
 # Grizzly SMS Fluxer Bot 🐻
 
-A **Fluxer** bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/) —
-the function/decorator-based successor to `discord.py`) that polls the
-**[Grizzly SMS](https://grizzlysms.com)** API for virtual phone numbers and
-delivers them into a Fluxer channel in near-real-time.
+A **Fluxer** bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
+the function/decorator-based successor to `discord.py`) that talks to the
+**[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone numbers,
+check activation status, query balance, list services/countries/prices, and
+top up via crypto.
 
-## What it does
+The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
-On `!grizzly wx 62 2.0` it opens a Grizzly SMS *number request* and polls
-`getNumber` until Grizzly returns a real number (`ACCESS_NUMBER:<id>:<number>`).
-Once returned it posts back to your channel with the activation id and the
-phone number, e.g.:
+    import fluxer
+    from fluxer import Bot, Intents
 
-```
-✅ Number acquired — ACT-999  Phone: +628****6789
-```
+This mirrors the reference Grizzly SMS stock bot
+(https://github.com/ErwannCharlier/GrizzlySmsBot) which polls the same endpoint,
+but swaps the ntfy webhook for a live Fluxer front-end and implements the whole
+Grizzly SMS activation API instead of just ``getNumber``.
 
-In practice you type a service (Apple, Google, WhatsApp, Telegram…), optionally
-a country code and a price cap, and the bot quietly fetches a disposable number
-and reports it back the moment Grizzly has one.
+API workflow
+------------
+1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
+2. Register ``!grizzly`` style commands on a text channel.
+3. ``!grizzly <service> [<country>] [<max_price>``] opens a number request and
+   polls ``getNumber`` until Grizzly returns a real phone number.
+4. Each running request is handled by its own background thread, so the bot can
+   run ``THREADS`` requests in parallel. When a request finishes (number
+   acquired, or the price cap elapses) the bot posts back to the channel — even
+   if the original caller is gone -- using ``fluxer.Client.send_message``.
+5. After a successful purchase the bot always posts the account balance.
+6. If the balance is too low to cover the requested price cap, the bot waits
+   for the user to top up (via ``!grizzly topup``) and retries automatically.
+7. Extra commands: ``status``/``status2``, ``setstatus``, ``balance``,
+   ``services``, ``countries``, ``prices``, ``topup``, ``stop``.
 
-## How it works
-
-1. Connects to the Fluxer gateway via `fluxer.Bot` and listens for `!grizzly`
-   commands in a configured text channel.
-2. Each request runs on a **background thread** from a pool of `THREADS` slots,
-   so the bot can fetch several numbers at once (one slot per active request).
-3. On success the bot **posts the number back to the channel** — even after the
-   person who issued the command has moved on.
-4. After **every purchase** the bot always posts the current account balance.
-5. If the balance is too low to cover the price cap, the bot replies with a
-   `!grizzly topup` address and returns control — **no automatic retry**; just
-   top up and re-run `!grizzly wx`.
-
-This mirrors the reference
-[Grizzly SMS stock bot](https://github.com/ErwannCharlier/GrizzlySmsBot),
-which polls the same endpoint, but swaps the ntfy webhook for a live Fluxer
-front-end and implements the whole Grizzly SMS activation API instead of just
-`getNumber`.
+Thread pool
+-----------
+Acquisition is a blocking HTTP loop. Rather than block the event loop, each
+``acquire()`` runs the loop on a :class:`asyncio.to_thread` worker, and the
+bot caps the number of concurrent acquisitions at ``THREADS`` using an
+:class:`asyncio.Semaphore`. This is how the bot "runs multiple threads
+depending on how many phone numbers you currently have active" -- every
+``!grizzly <service>`` call takes a slot; idle slots are free, so you can
+concurrently fetch as many numbers as your thread limit allows. When a slot
+becomes free (request done or cancelled) a new one may start immediately.
 
 ## Commands
 
 Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy.
 
-| Command | Description |
+|| Command | Description |
 | --- | --- |
 | `!grizzly wx` | Request a number for service `wx` (Apple) |
 | `!grizzly wx 62` | …for country code 62 |
@@ -103,20 +107,17 @@ That's it — the bot runs as `grizzly-bot`, with all of its config coming from
 ## The Compose File 📋
 
 The real, up-to-date compose file lives in the repo at `docker-compose.yml` —
-you don't need to create it manually; the Quick start and Portainer deploy both
-use it. It's shown here for reference so you can see what gets built.
+you don't need to create it manually; the Quick start uses it. It's shown here
+for reference so you can see what gets built.
 
-The two bits worth a look before you use it are the **`volumes:`** lines — one
-mounts the folder holding this repo in, the other mounts `config.json` in — and
-both paths are yours to change (see `Volumes` below). Copy/paste this block if
-you're deploying through Portainer, since that's the only place you need to
-reproduce the file:
+The two bits worth a look are the **`volumes:`** lines — one mounts the folder
+holding this repo in, the other mounts `config.json` in — and both paths are
+yours to change (see `Volumes` below):
 
 ```yaml
 services:
   grizzly-bot:
     # Built locally from Dockerfile + bot.py + requirements.txt (no registry pull).
-    # build.context points at the repo root so Portainer can find the Dockerfile.
     build:
       context: /srv/grizzly-sms-fluxer
       dockerfile: Dockerfile
@@ -128,21 +129,18 @@ services:
     ports:
       - "9098:9098"
 
-    # Absolute host paths (Portainer inline editor can't use "./" relative paths).
+    # Absolute host paths.
     volumes:
       - /srv/grizzly-sms-fluxer:/repo:ro
       - /srv/grizzly-sms-fluxer/config.json:/app/config.json:ro
 ```
 
-> Change the paths after `/srv/grizzly-sms-fluxer/...` if your repo lives elsewhere. The
-> `build.context` is the crucial fix for the classic Portainer error
-> *"failed to read dockerfile: open Dockerfile: no such file or directory"* —
-> without it, Portainer builds from its own empty stack folder.
+> Change the paths after `/srv/grizzly-sms-fluxer/...` if your repo lives elsewhere.
 
 ## Config file (JSON) 📋
 
-The bot reads **all** of its config from a JSON file. In Docker/Portainer that's
-`config.json` mounted from the repo (see the `volumes:` above). `config.json`
+The bot reads **all** of its config from a JSON file — `config.json` mounted
+from the repo (see the `volumes:` above). `config.json`
 is committed with placeholder values — edit it in place, fill in the
 **three required** values, and leave the rest as they are: every other key has a
 sensible built-in default (see `Configuration` below), so you never need to
@@ -160,36 +158,7 @@ A minimal file only needs the three required keys; anything you omit falls back
 to the default. Edit in place — the placeholder values are committed, so fill
 in real secrets before deploying.
 
-## Deploying in Portainer 🐳
-
-Two ways to deploy, same result.
-
-**A — `docker compose` (recommended).** Same commands as the CLI, just run
-them against the cloned repo folder. `config.json` is mounted the same way;
-nothing to paste.
-
-**B — Portainer "Compose" / inline deploy (no clone needed).** Paste the whole
-compose file into Portainer's compose editor. Two absolute paths are already
-set — just edit the parts after `/srv/grizzly-sms-fluxer/...` if your repo is elsewhere:
-
-1. `build.context` → the folder holding the Dockerfile (the repo root). This is
-   the fix for *"failed to read dockerfile: open Dockerfile: no such file or
-   directory"* — Portainer otherwise builds from its own empty stack folder.
-2. `volumes` → absolute host paths so the container can reach the repo and
-   `config.json` (Portainer's inline editor can't use `./` relative paths).
-3. Edit `config.json` in that repo folder and fill in the three secrets.
-4. Deploy. It runs `docker compose up -d --build`.
-
-The **Stack base directory** field — at the top of the stack form — is where
-Portainer writes the compose and metadata. It can be left at the default; it
-only holds Portainer's generated compose + metadata, never bot data. The bot
-writes nothing at runtime — all output is stdout — so there is no data
-directory to manage inside the container.
-
-> The Compose file uses standard `docker build` syntax, so it works both as a
-> Portainer Compose stack and with plain `docker compose up -d --build`.
-
-### Where the image comes from
+## Where the image comes from
 
 `docker-compose.yml` builds the image **locally from the Dockerfile** (`build:`)
 — it does **not** pull anything from Docker Hub, GitHub Packages, or any other
@@ -199,14 +168,12 @@ registry. The three things Docker needs are:
 2. `bot.py` and `requirements.txt` (sent as the build context)
 3. The `docker-compose.yml` itself
 
-…and they're all in this repo. In the **inline Portainer deploy** the
-`build.context` path points Docker at those files on the host, so no clone is
-needed.
+…and they're all in this repo.
 
 **When you host this on GitHub in the future:** same behavior — Docker still
 builds locally. The Dockerfile isn't shipped to a registry, so GitHub (or
 Docker Hub) never needs to host the image for you. The only change is the clone
-URL (for option A):
+URL (for the quick start):
 
 ```bash
 git clone https://github.com/BlackHelio/grizzly-sms-fluxer.git
@@ -215,7 +182,7 @@ docker compose up -d --build
 ```
 
 (The compose file is identical either way — `build:` always builds from
-what's checked out. For inline Portainer just edit the paths.)
+what's checked out.)
 
 ## Quick start (bare)
 
@@ -234,7 +201,7 @@ built-in defaults in the code, so you can leave them entirely alone. The
 `config.json` file lives in the repo, mounted into the container by
 `docker-compose.yml`.
 
-| Key | Required | Default | Description |
+|| Key | Required | Default | Description |
 | --- | --- | --- | --- |
 | `grizzly_api_key` | yes | — | Grizzly SMS API key |
 | `fluxer_token` | yes | — | Fluxer bot token |
@@ -255,8 +222,7 @@ built-in defaults in the code, so you can leave them entirely alone. The
 
 ## Volumes
 
-Two bind mounts in the compose — both use **absolute host paths** (Portainer's
-inline editor can't use `./` relative paths):
+Two bind mounts in the compose — both use **absolute host paths**:
 
 ```yaml
 volumes:

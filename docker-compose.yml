@@ -6,23 +6,10 @@
 #
 # The build uses the Dockerfile + bot.py + requirements.txt in this repo.
 #
-# ==== Deploying in Portainer (paste the whole file into the compose editor) ====
-#
-# Two absolute paths are already set — CHANGE the parts after /srv/grizzly-sms-fluxer/...
-# if your repo lives somewhere else:
-#
-#   1. build.context   -> the folder holding the Dockerfile (the repo root).
-#      Portainer normally builds from its own empty stack folder, so this tells
-#      it where the Dockerfile actually is on the host. This is what fixes
-#      "failed to read dockerfile: open Dockerfile: no such file or directory".
-#
-#   2. volumes         -> absolute host paths to the repo. Mount the repo so the
-#      container can reach the code, and mount config.json where bot.py reads it
-#      (/app/config.json). Absolute host paths are used on purpose so they work
-#      in Portainer's inline editor (no "./" relative paths).
-#
-# NOTE: config.json must exist at /srv/grizzly-sms-fluxer/
-# and have valid content (edit the placeholder values in it before deploying).
+# Change the absolute paths in the volumes:/build.context block if your repo
+# lives somewhere other than /srv/grizzly-sms-fluxer.
+# config.json must exist at that path with valid content (edit the placeholder
+# values before deploying).
 
 services:
   grizzly-bot:
