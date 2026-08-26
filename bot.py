@@ -842,8 +842,9 @@ class GrizzlyBot:
         except requests.RequestException as e:
             await ctx.send(f"❌ services request failed: {e}")
             return
-        names = ", ".join(f"{s.get('code')}({s.get('name')})" for s in services[:50])
-        await ctx.send(f"📋 Services ({len(services)}): `{names}`")
+        rows = [(str(s.get("code")), str(s.get("name") or "").strip())
+                for s in services if s.get("code")]
+        await self._page_grid(ctx, f"📋 Services ({len(rows)})", rows)
 
     async def _cmd_countries(self, ctx) -> None:
         try:
@@ -853,9 +854,44 @@ class GrizzlyBot:
             return
         # getCountries returns a dict keyed by country code, e.g.
         # {"18":{"id":18,"eng":"Cameroon"}, ...} — not a JSON array.
-        names = ", ".join(f"{code} ({info.get('eng', info.get('name'))})"
-                          for code, info in list(countries.items())[:50])
-        await ctx.send(f"🌍 Countries ({len(countries)}): `{names}`")
+        rows = [(str(code), str(info.get("eng", info.get("name", ""))).strip())
+                for code, info in countries.items() if info]
+        await self._page_grid(ctx, f"🌍 Countries ({len(rows)})", rows)
+
+    @staticmethod
+    async def _page_grid(ctx, header, rows) -> None:
+        """Format ``rows`` (code, name) as an aligned two-column grid split
+        into Discord-sized pages so all entries are shown, not just the first 50.
+
+        Each page is byte-accurate under the 2000-char Discord limit: rows are
+        accumulated one at a time and the page flushed the instant the next row
+        would overflow, so every entry is guaranteed to appear.
+        """
+        if not rows:
+            await ctx.send(f"{header} (none)")
+            return
+        width = max(len(code) for code, _ in rows)
+        # Step 1: split rows into bodies, keeping each full page under 1990.
+        bodies: list[list[str]] = []
+        body: list[str] = []
+        body_len = 0
+        for code, name in rows:
+            line = f"  {code:<{width}} {name}"
+            # adding this line to the current page costs line_len + "\n" + separator
+            add_cost = len(line) + 1 + (len(header) + 2 if body else len(header))
+            if body and body_len + add_cost > 1990:
+                bodies.append(body)
+                body = []
+                body_len = 0
+            body.append(line)
+            body_len += add_cost
+        if body:
+            bodies.append(body)
+
+        # Step 2: stamp the page index/total, then send each page.
+        total = len(bodies)
+        for i, body in enumerate(bodies, 1):
+            await ctx.send(f"{header} — page {i}/{total}\n" + "\n".join(body))
 
     async def _cmd_prices(self, ctx, args) -> None:
         service = args[0] if len(args) > 0 else ""
