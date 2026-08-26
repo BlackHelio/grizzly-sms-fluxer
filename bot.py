@@ -768,6 +768,42 @@ class GrizzlyBot:
                 return
             await self._handle_page_turn(message, number)
 
+        # Confirm-before-buy gate. When enabled, `_confirmation` posts a
+        # message with ✅ / ❌ reactions and awaits this handler to learn
+        # whether the user proceeded or cancelled. Without this registration
+        # the confirmation always times out at `CONFIRMATION_TIMEOUT_SECONDS`
+        # and fails open (the request just proceeds), so the "confirm" becomes
+        # a 60s delay instead of a gate.
+        @self.bot.event
+        async def on_raw_reaction_add(raw) -> None:
+            try:
+                pending = self._pending.get(int(raw.message_id))
+            except (AttributeError, TypeError, ValueError):
+                return
+            if pending is None:
+                return
+            if getattr(raw, "event_type", "") != "REACTION_ADD":
+                return
+            try:
+                emoji = raw.emoji
+                key = getattr(emoji, "unicode", None) or getattr(emoji, "name", None)
+            except AttributeError:
+                return
+            result_holder = pending[1]
+            if key == "\u2705":
+                result_holder[0] = True
+            elif key == "\u274c":
+                result_holder[0] = False
+            else:
+                return
+            ev = pending[0]
+            with self._pending_lock:
+                # Guard against a late reaction firing after the timeout: if the
+                # message has already been popped, this is a stale event.
+                if self._pending.get(int(raw.message_id)) is not pending:
+                    return
+                ev.set()
+
     # -- static help -------------------------------------------------------
     @staticmethod
     def help_text() -> str:
