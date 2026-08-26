@@ -74,6 +74,11 @@ LOG = logging.getLogger("grizzly-fluxer")
 # (see docker-compose.yml). The path is editable.
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
+# Rows per page when listing services/countries. Kept modest so a full listing
+# lands in a handful of messages instead of the ~50-page flood the old
+# ~1990-char-per-page grid produced.
+PAGE_SIZE = 60
+
 # Built-in defaults. Any key omitted from the config file falls back to this,
 # so a minimal config file only needs the three required values.
 DEFAULT_CONFIG = {
@@ -653,10 +658,10 @@ class GrizzlyBot:
                 await self._cmd_balance(ctx)
                 return
             if sub == "services":
-                await self._cmd_services(ctx)
+                await self._cmd_services(ctx, tokens[2:])
                 return
             if sub == "countries":
-                await self._cmd_countries(ctx)
+                await self._cmd_countries(ctx, tokens[2:])
                 return
             if sub == "prices":
                 await self._cmd_prices(ctx, tokens[2:])
@@ -693,8 +698,8 @@ class GrizzlyBot:
             "- `!grizzly setstatus <id> <status>` - -1 cancel, 1 ready, 3 wait-code,\n"
             "  6 complete, 8 cancel\n"
             "- `!grizzly balance` - show account balance\n"
-            "- `!grizzly services` - list available services\n"
-            "- `!grizzly countries` - list supported countries\n"
+            "- `!grizzly services [query] [page]` - list services (search + paginate)\n"
+            "- `!grizzly countries [query] [page]` - list countries (search + paginate)\n"
             "- `!grizzly prices [<service> [<country>]]` - show prices by country\n"
             "- `!grizzly topup` - show a USDT (Tron) top-up address\n"
             "- `!grizzly auth add <id>` / `remove <id>` / `list` - (admin) manage access\n"
@@ -861,17 +866,72 @@ class GrizzlyBot:
             return
         await ctx.send(f"💰 Balance: `{raw}`")
 
-    async def _cmd_services(self, ctx) -> None:
+    async def _cmd_services(self, ctx, args=None) -> None:
+        """List services with text search and pagination.
+
+        Usage:
+            `!grizzly services`                 all services, page 1
+            `!grizzly services whatsapp`        match "whatsapp" across code+name
+            `!grizzly services wx 3`            match on page 3 of the results
+
+        The ``args`` are the tokens after the ``services`` subcommand. The first
+        bare token (after a numeric page number) is the search query; a trailing
+        integer is treated as the page. This avoids dumping dozens of ~2000-char
+        pages that previously flooded the channel.
+        """
+        args = args or []
+        query = ""
+        page = 1
+        # First pass: pull out a trailing integer (page) and the first bare token
+        # (query) so "!grizzly services wx 3" means query=wx page=3.
+        positional = [a for a in args]
+        for tok in positional:
+            if not tok.isdigit():
+                query = tok
+            else:
+                try:
+                    page = int(tok)
+                except ValueError:
+                    pass
+        if query:
+            query = query.lower()
+
         try:
             services = await asyncio.to_thread(self.grizzly.get_services)
         except requests.RequestException as e:
             await ctx.send(f"❌ services request failed: {e}")
             return
+
         rows = [(str(s.get("code")), str(s.get("name") or "").strip())
                 for s in services if s.get("code")]
-        await self._page_grid(ctx, f"📋 Services ({len(rows)})", rows)
+        if query:
+            rows = [r for r in rows
+                    if query in r[0].lower() or query in r[1].lower()]
 
-    async def _cmd_countries(self, ctx) -> None:
+        if not rows:
+            await ctx.send("🔎 No services match that query.")
+            return
+
+        header = f"📋 Services ({len(rows)})"
+        if query:
+            header = f"📋 Services — `{query}` ({len(rows)})"
+        await self._page_grid(ctx, header, rows, page_size=PAGE_SIZE)
+
+    async def _cmd_countries(self, ctx, args=None) -> None:
+        args = args or []
+        query = ""
+        page = 1
+        for tok in args:
+            if not tok.isdigit():
+                query = tok
+            else:
+                try:
+                    page = int(tok)
+                except ValueError:
+                    pass
+        if query:
+            query = query.lower()
+
         try:
             countries = await asyncio.to_thread(self.grizzly.get_countries)
         except requests.RequestException as e:
@@ -881,16 +941,28 @@ class GrizzlyBot:
         # {"18":{"id":18,"eng":"Cameroon"}, ...} — not a JSON array.
         rows = [(str(code), str(info.get("eng", info.get("name", ""))).strip())
                 for code, info in countries.items() if info]
-        await self._page_grid(ctx, f"🌍 Countries ({len(rows)})", rows)
+        if query:
+            rows = [r for r in rows
+                    if query in r[0].lower() or query in r[1].lower()]
+        if not rows:
+            await ctx.send("🔎 No countries match that query.")
+            return
+        header = f"🌍 Countries ({len(rows)})"
+        if query:
+            header = f"🌍 Countries — `{query}` ({len(rows)})"
+        await self._page_grid(ctx, header, rows, page_size=PAGE_SIZE, page=page)
 
     @staticmethod
-    async def _page_grid(ctx, header, rows) -> None:
-        """Format ``rows`` (code, name) as an aligned two-column grid split
-        into Discord-sized pages so all entries are shown, not just the first 50.
+    async def _page_grid(ctx, header, rows, page_size=PAGE_SIZE,
+                         page: int = 1) -> None:
+        """Format ``rows`` (code, name) into Discord-sized pages.
 
-        Each page is byte-accurate under the 2000-char Discord limit: rows are
-        accumulated one at a time and the page flushed the instant the next row
-        would overflow, so every entry is guaranteed to appear.
+        Unlike the old behaviour (which packed ~1990 chars per page and could
+        spill ~50 rows), each page now holds ``page_size`` rows by default, so a
+        typical listing lands in a handful of pages. Pass ``page`` to jump to a
+        specific page. Each page is byte-accurate under the 2000-char Discord
+        limit: rows are accumulated one at a time and the page flushed the
+        instant the next row would overflow, so every entry still appears.
         """
         if not rows:
             await ctx.send(f"{header} (none)")
@@ -915,6 +987,11 @@ class GrizzlyBot:
 
         # Step 2: stamp the page index/total, then send each page.
         total = len(bodies)
+        if page > 1 and page <= total:
+            bodies = bodies[page - 1:page]
+            total = 1
+        elif page > total:
+            await ctx.send(f"📄 Only {total} page(s). Showing page 1.")
         for i, body in enumerate(bodies, 1):
             await ctx.send(f"{header} — page {i}/{total}\n" + "\n".join(body))
 
