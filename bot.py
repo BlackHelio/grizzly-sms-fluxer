@@ -925,6 +925,22 @@ class GrizzlyBot:
         if not self._require_authenticated(ctx, service):
             return
 
+        # Reject unknown services up front rather than letting the price lookup
+        # return nothing (cheapest == None), which would fall back to the
+        # default country and send a getNumber that polls until the acquisition
+        # timeout instead of failing immediately.
+        try:
+            services = await asyncio.to_thread(self.grizzly.get_services)
+        except requests.RequestException as e:
+            self._sem.release()
+            await ctx.send(f"❌ services lookup failed: {e}")
+            return
+        known = {str(s.get("code")).lower() for s in services if s.get("code")}
+        if service.lower() not in known:
+            self._sem.release()
+            await ctx.send(f"❌ Unknown service `{service}`. Run `!grizzly services` to see the list.")
+            return
+
         # Take a pool slot; if the bot is stopped, bail out.
         if self._stop_requested:
             await ctx.send("⏹️ Bot is stopping — request not started.")
