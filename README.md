@@ -18,19 +18,38 @@ Grizzly SMS activation API instead of just ``getNumber``.
 
 API workflow
 ------------
-1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
-2. Register ``!grizzly`` style commands on a text channel.
-3. ``!grizzly <service> [<country>] [<max_price>``] opens a number request and
-   polls ``getNumber`` until Grizzly returns a real phone number.
-4. Each running request is handled by its own background thread, so the bot can
-   run ``THREADS`` requests in parallel. When a request finishes (number
-   acquired, or the price cap elapses) the bot posts back to the channel — even
-   if the original caller is gone -- using ``fluxer.Client.send_message``.
-5. After a successful purchase the bot always posts the account balance.
-6. If the balance is too low to cover the requested price cap, the bot waits
-   for the user to top up (via ``!grizzly topup``) and retries automatically.
-7. Extra commands: ``status``/``status2``, ``setstatus``, ``balance``,
-   ``services``, ``countries``, ``prices``, ``topup``, ``stop``.
+1. Connect to the Fluxer gateway via `fluxer.Bot` (async).
+2. Register `!grizzly` style commands on a text channel.
+3. `!grizzly <service> [<max_price>]` opens a number request. The bot first
+   asks Grizzly for all prices (`getPrices`) and picks the **cheapest** country
+   that serves the service and is within the price cap (`max_price`), so you
+   never overpay. If prices are unavailable it falls back to
+   `grizzly_default_country`.
+4. The bot opens the number (`getNumber`), then hands it to a **background
+   SMS monitor** thread. The monitor polls `getStatusV2` until Grizzly returns a
+   code/SMS, posts the code (and SMS body) back to the channel, and — if nothing
+   arrives within `sms_timeout_seconds` (default 300s) — **auto-cancels** the
+   activation (`setStatus -1`) so the balance is not wasted.
+5. Each running request is handled by its own monitor thread, so the bot runs
+   `THREADS` requests in parallel. When a request finishes (code received,
+   auto-cancelled, or the price cap elapsed) the bot posts back to the channel —
+   even if the original caller is gone — by channel id.
+6. After a request finishes the bot posts the account balance. If the balance
+   is too low to cover the price, it tells the user to top up (via
+   `!grizzly topup`).
+7. Extra commands: `status`/`status2`, `setstatus`, `balance`, `services`,
+   `countries`, `prices`, `topup`, `auth`, `admin`, `stop`.
+
+Auth
+----
+By default the bot accepts requests from **everyone** in the channel. To lock it
+down, put allowed account ids in `authenticated_account_ids` (a JSON list) in
+`config.json` — then only those ids may request numbers. An admin may add or
+remove allowed users at runtime with `!grizzly auth add/remove/list`.
+
+An admin is any account id listed in `admin_account_ids` (JSON list) in
+`config.json`. Admin-only commands are `!grizzly auth ...`, `!grizzly admin ...`,
+`!grizzly status`, `!grizzly status2`, and `!grizzly setstatus`.
 
 Thread pool
 -----------
@@ -52,13 +71,18 @@ Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy
 | `!grizzly wx` | Request a number for service `wx` (Apple) |
 | `!grizzly wx 62` | …for country code 62 |
 | `!grizzly wx 62 2.0` | …with a price cap of 2.0 (skips anything pricier) |
-| `!grizzly status 583924716` | Fetch activation status (`STATUS_OK:<code>`) |
-| `!grizzly status2 583924716` | Fetch full SMS + code (JSON v2) |
-| `!grizzly setstatus 583924716 3` | Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |
+|| `!grizzly status 583924716` | (admin) Fetch activation status (`STATUS_OK:<code>`) |
+|| `!grizzly status2 583924716` | (admin) Fetch full SMS + code (JSON v2) |
+|| `!grizzly setstatus 583924716 3` | (admin) Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |
 | `!grizzly balance` | Show account balance |
 | `!grizzly services` | List available services |
 | `!grizzly countries` | List supported countries |
 | `!grizzly prices wx 62` | Show prices (optionally filtered by service/country) |
+| `!grizzly auth list` | (admin) List allowed account ids |
+| `!grizzly auth add <id>` | (admin) Allow a user to use the bot |
+| `!grizzly auth remove <id>` | (admin) Remove a user from the allowlist |
+| `!grizzly admin list` | (admin) List admin ids |
+| `!grizzly admin add <id>` | (admin) Grant admin |
 | `!grizzly topup` | Show the top-up address (see below) |
 | `!grizzly help` | Show help |
 | `!grizzly stop` | Stop the bot (cancels active requests) |
@@ -141,8 +165,11 @@ in real secrets before deploying.
 | `threads` | no | `2` | Background pollers (concurrent requests) |
 | `poll_interval` | no | `1.0` | Seconds between Grizzly polls |
 | `request_timeout_seconds` | no | `10` | HTTP timeout |
-| `max_request_interval` | no | `5` | Max pause after an HTTP error |
-| `log_level` | no | `INFO` | `INFO` or `DEBUG` |
+|| `max_request_interval` | no | `5` | Max pause after an HTTP error |
+|| `log_level` | no | `INFO` | `INFO` or `DEBUG` |
+|| `sms_timeout_seconds` | no | `300` | Seconds to wait for a code before auto-cancelling an activation |
+|| `admin_account_ids` | no | `[]` | JSON list of Fluxer user ids granted admin commands (`auth`, `admin`, `status`, `setstatus`) |
+|| `authenticated_account_ids` | no | `[]` | JSON list of Fluxer user ids allowed to request numbers; empty = everyone |
 
 > You only need to fill in the first three. The others are listed here for
 > reference; leave them at their defaults unless you have a reason to override.
