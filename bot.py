@@ -5,8 +5,8 @@ Grizzly SMS Fluxer Bot
 A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
 the function/decorator-based successor to `discord.py`) that talks to the
 **[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone numbers,
-check activation status, query balance, list services/countries/prices, and
-top up via crypto.
+wait for (and relay) the verification SMS, query balance, list services /
+countries / prices, and top up via crypto.
 
 The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
@@ -22,25 +22,31 @@ API workflow
 ------------
 1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
 2. Register ``!grizzly`` style commands on a text channel.
-3. ``!grizzly <service> [<country>] [<max_price>``] opens a number request and
-   polls ``getNumber`` until Grizzly returns a real phone number.
-4. Each running request is handled by its own background thread, so the bot can
-   run ``THREADS`` requests in parallel. When a request finishes (number
-   acquired, or the price cap elapses) the bot posts back to the channel — even
-   if the original caller is gone -- using ``fluxer.Client.send_message``.
-5. After a successful purchase the bot always posts the account balance.
-6. If the balance is too low to cover the requested price cap, the bot waits
-   for the user to top up (via ``!grizzly topup``) and retries automatically.
-7. Extra commands: ``status``/``status2``, ``setstatus``, ``balance``,
-   ``services``, ``countries``, ``prices``, ``topup``, ``stop``.
+3. ``!grizzly <service> [<country>] [<max_price>]`` requests a number for the
+   **cheapest** country that serves the service and polls ``getNumber`` until
+   Grizzly returns a real phone number.
+4. Each active number is handled by its own background monitor thread: it
+   polls ``getStatusV2`` for a code/SMS, relays whatever Grizzly returns to the
+   channel, and **auto-cancels** the number if nothing arrives within
+   ``sms_timeout_seconds`` (default 300 s) so the balance is not wasted.
+5. After a number is acquired (or cancelled) the bot posts the account balance.
+6. If the balance is too low to cover the requested price cap, the bot tells
+   the user to top up (via ``!grizzly topup``).
+
+Auth
+----
+By default the bot accepts requests from **everyone** in the channel. To lock
+it down, put allowed account ids in ``authenticated_account_ids`` (a JSON list)
+in ``config.json`` — then only those ids may request numbers. An admin may add
+or remove allowed users at runtime with ``!grizzly auth add/remove/list``.
 
 Thread pool
 -----------
 Acquisition is a blocking HTTP loop. Rather than block the event loop, each
-``acquire()`` runs the loop on a :class:`asyncio.to_thread` worker, and the
+``acquire()`` runs the loop on an :class:`asyncio.to_thread` worker, and the
 bot caps the number of concurrent acquisitions at ``THREADS`` using an
-:class:`asyncio.Semaphore`. This is how the bot "runs multiple threads
-depending on how many phone numbers you currently have active" -- every
+:class:`asyncio.Semaphore`. This is how the bot "runs multiple threads depending
+on how many phone numbers you currently have active" -- every
 ``!grizzly <service>`` call takes a slot; idle slots are free, so you can
 concurrently fetch as many numbers as your thread limit allows. When a slot
 becomes free (request done or cancelled) a new one may start immediately.
@@ -53,8 +59,9 @@ import json
 import logging
 import os
 import signal
-from dataclasses import dataclass, field
-from typing import Optional, Any
+import time
+from dataclasses import dataclass
+from typing import Optional
 
 import fluxer
 import requests
@@ -83,15 +90,19 @@ DEFAULT_CONFIG = {
     "request_timeout_seconds": 10.0,
     "max_request_interval": 5.0,
     "log_level": "INFO",
+    # Max seconds to wait for a code before auto-cancelling an activation.
+    "sms_timeout_seconds": 300,
     # Fluxer self-hosting (Fluxcord-style). Empty = use the public Fluxer
     # network. `fluxer_api_base_url` is resolved through
     # `.well-known/fluxer` to find the `api`/`media`/`webapp` endpoints; leave
     # `fluxer_media_base_url` empty to inherit the resolved `media` endpoint.
-    # `admin_account_ids` is a JSON list of Fluxer user IDs granted the admin
-    # commands (`!grizzly admin ...`).
+    # `admin_account_ids` is a JSON list of Fluxer user ids granted admin
+    # commands (`!grizzly admin ...` / `!grizzly auth ...`). `authenticated_account_ids`
+    # is a JSON list of Fluxer user ids allowed to use the bot; empty = everyone.
     "fluxer_api_base_url": "",
     "fluxer_media_base_url": "",
     "admin_account_ids": [],
+    "authenticated_account_ids": [],
 }
 
 
@@ -151,6 +162,7 @@ class Config:
     command_name: str = "grizzly"
     default_country: str = ""
     max_price_default: str = "999"
+    sms_timeout_seconds: float = 300.0
     log_level: str = "INFO"
     # Fluxer self-hosting knobs (mirroring Fluxcord's config pattern). When
     # empty, fluxer.py falls back to its own default (the public
@@ -159,6 +171,7 @@ class Config:
     fluxer_api_base_url: str = ""
     fluxer_media_base_url: str = ""
     admin_account_ids: tuple[str, ...] = ()
+    authenticated_account_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_file(cls, path: str = CONFIG_PATH) -> "Config":
@@ -201,11 +214,15 @@ class Config:
                 request_timeout=float(merged["request_timeout_seconds"]),
                 max_request_interval=float(merged["max_request_interval"]),
                 workers=int(merged["threads"]),
+                sms_timeout_seconds=float(merged["sms_timeout_seconds"]),
                 log_level=str(merged["log_level"]),
                 fluxer_api_base_url=str(merged["fluxer_api_base_url"]).strip(),
                 fluxer_media_base_url=str(merged["fluxer_media_base_url"]).strip(),
                 admin_account_ids=tuple(
                     str(x).strip() for x in (merged["admin_account_ids"] or []) if x
+                ),
+                authenticated_account_ids=tuple(
+                    str(x).strip() for x in (merged["authenticated_account_ids"] or []) if x
                 ),
             )
         except (ValueError, TypeError) as e:
@@ -324,7 +341,7 @@ class GrizzlyClient:
         res = self._get("getCountries")
         return res.get("json", {})
 
-    # -- getPrices (by country) --------------------------------------------
+    # -- getPrices (service_country: price) --------------------------------
     def get_prices(self, service: str = "", country: str = "") -> dict:
         params = {}
         if service:
@@ -333,6 +350,35 @@ class GrizzlyClient:
             params["country"] = country
         res = self._get("getPrices", params)
         return res.get("json", {})
+
+    def cheapest_country(self, service: str, max_price: str = "") -> tuple[str, str, float] | None:
+        prices = self.get_prices(service=service)
+        if not prices:
+            # getPrices can return nothing useful; fall back to the default
+            # country so the request still goes through.
+            LOG.debug("no prices returned for service %s", service)
+            return None
+
+        best: tuple[str, float] | None = None
+        for key, value in prices.items():
+            if not key.startswith(service + "_"):
+                continue
+            country_code = key[len(service) + 1:]
+            try:
+                price = float(value)
+            except (TypeError, ValueError):
+                continue
+            if max_price and price > float(max_price):
+                continue
+            if best is None or price < best[1]:
+                best = (country_code, price)
+
+        if best is None:
+            return None
+        countries = self.get_countries()
+        info = countries.get(best[0])
+        name = info.get("eng") if isinstance(info, dict) else ""
+        return (best[0], name, best[1])
 
     # -- getBalance --------------------------------------------------------
     def get_balance(self) -> str:
@@ -358,7 +404,7 @@ class GrizzlyClient:
         return self._get("getStatusV2", {"id": activation_id})
 
     def get_status_code(self, activation_id: str) -> str:
-        """Short status label from getStatus (e.g. ``STATUS_OK:code``)."""
+        """Short status label from getStatus (e.g. ``STATUS_OK:54321``)."""
         res = self._get("getStatus", {"id": activation_id})
         return res.get("text", "")
 
@@ -383,7 +429,7 @@ class GrizzlyClient:
 
 
 # ---------------------------------------------------------------------------
-# Number acquisition (async poller off the event loop)
+# Number acquisition + SMS monitoring (async, off the event loop)
 # ---------------------------------------------------------------------------
 @dataclass
 class Acquisition:
@@ -393,6 +439,10 @@ class Acquisition:
     country: str = ""
     poll_count: int = 0
     error: Optional[str] = None
+    # populated by the monitor
+    code: Optional[str] = None
+    sms: Optional[str] = None
+    cancelled: bool = False
 
 
 async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
@@ -437,6 +487,65 @@ async def acquire(grizzly: GrizzlyClient, config: Config,
                            country=grizzly.country)
 
 
+async def _sms_monitor(grizzly: GrizzlyClient, config: Config,
+                       activation_id: str, country: str, service: str,
+                       phone_number: str) -> Acquisition:
+    """Poll getStatusV2 for a code/SMS, auto-cancel on timeout.
+
+    Grizzly drives an activation through status labels:
+    ``STATUS_WAIT_CODE`` (code pending) -> ``STATUS_OK:<code>``. The ``smsV2``
+    form (getStatusV2) returns ``verification`` type, ``code``, and ``sms``.
+    Here we wait up to ``sms_timeout_seconds`` for a code; if none arrives we
+    cancel the activation so the number (and balance) are not wasted, then
+    return an ``Acquisition`` describing the outcome for the caller to relay.
+    """
+    deadline = loop = None
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + config.sms_timeout_seconds
+    except Exception:
+        deadline = time.monotonic() + config.sms_timeout_seconds
+
+    sleep_time = min(config.poll_interval, config.max_request_interval)
+    polls = 0
+    last_detail: dict = {}
+    while True:
+        try:
+            detail = await asyncio.to_thread(grizzly.get_status_v2, activation_id)
+            last_detail = detail.get("json", detail)
+            polls += 1
+            code = last_detail.get("code")
+            sms = last_detail.get("sms")
+            verification = last_detail.get("verification")
+            if code:
+                return Acquisition(activation_id, phone_number, service=service,
+                                   country=country, code=str(code), sms=sms,
+                                   poll_count=polls)
+            # STATUS_WAIT_CODE / STATUS_OK-without-code: keep waiting.
+            if verification and str(verification).upper().startswith("STATUS_OK"):
+                # v2 sometimes codes the number under a non-`code` field.
+                fallback = last_detail.get("sms")
+                if fallback:
+                    return Acquisition(activation_id, phone_number, service=service,
+                                       country=country, code=str(fallback), sms=fallback,
+                                       poll_count=polls)
+            # check timeout
+            now = loop.time() if loop is not None else time.monotonic()
+            if now >= deadline:
+                LOG.info("auto-cancelling activation %s after %ds", activation_id,
+                         config.sms_timeout_seconds)
+                try:
+                    await asyncio.to_thread(grizzly.set_status, activation_id, "-1")
+                except requests.RequestException as e:
+                    LOG.warning("auto-cancel failed for %s: %s", activation_id, e)
+                return Acquisition(activation_id, phone_number, service=service,
+                                   country=country, cancelled=True, poll_count=polls,
+                                   error="no_code_timeout")
+        except requests.RequestException as e:
+            LOG.warning("status poll %d failed: %s", polls, e)
+        await asyncio.sleep(sleep_time)
+
+
 # ---------------------------------------------------------------------------
 # Grizzly bot (fluxer-py based)
 # ---------------------------------------------------------------------------
@@ -467,8 +576,42 @@ class GrizzlyBot:
         # Live admin set (base list comes from config; runtime edits mutate
         # this, not the frozen Config).
         self.admin_ids = set(config.admin_account_ids)
+        # Live authenticated set (users allowed to use the bot). Empty =
+        # everyone. Runtime edits mutate this, not the frozen Config.
+        self.authenticated_ids = set(config.authenticated_account_ids)
         self._register(config.command_name)
 
+    # -- auth helpers ------------------------------------------------------
+    def _is_admin(self, ctx) -> bool:
+        """Admin-only guard: the caller's Fluxer account id must be listed."""
+        account_id = str(getattr(ctx.author, "id", ""))
+        return account_id in self.admin_ids
+
+    def _is_authenticated(self, ctx) -> bool:
+        """Access guard: empty allowlist = everyone; otherwise the caller's id."""
+        if not self.authenticated_ids:
+            return True
+        account_id = str(getattr(ctx.author, "id", ""))
+        return account_id in self.authenticated_ids
+
+    async def _require_admin(self, ctx) -> bool:
+        """Admin guard; reply and return False if the caller isn't an admin."""
+        if not self._is_admin(ctx):
+            await ctx.send("🚫 Admins only.")
+            return False
+        return True
+
+    async def _require_authenticated(self, ctx, service: str) -> bool:
+        """Access guard for number requests; reply and return False if denied."""
+        if self._is_authenticated(ctx):
+            return True
+        if self.authenticated_ids:
+            await ctx.send("🔒 This bot is invite-only. Ask an admin to `!grizzly auth add <your_id>`.")
+        else:
+            await ctx.send(f"⚠️ Number requests are currently locked. Ask an admin to `!grizzly auth add <your_id>`.")
+        return False
+
+    # -- registration / dispatch ------------------------------------------
     def _register(self, command_name: str) -> None:
         @self.bot.command(command_name)
         async def grizzly(ctx) -> None:
@@ -506,23 +649,24 @@ class GrizzlyBot:
             if sub == "topup":
                 await self._cmd_topup(ctx, tokens[2:])
                 return
+            if sub == "auth":
+                await self._cmd_auth(ctx, tokens[2:])
+                return
             if sub == "admin":
                 await self._cmd_admin(ctx, tokens[2:])
                 return
-            # !grizzly <service> [<country>] [<max_price>]
+            # !grizzly <service> [<max_price>]
             service = tokens[1]
-            country = tokens[2] if len(tokens) > 2 else "country"
-            max_price = tokens[3] if len(tokens) > 3 else ""
-            await self._start_acquisition(ctx, service, country, max_price)
+            max_price = tokens[2] if len(tokens) > 2 else ""
+            await self._start_acquisition(ctx, service, max_price)
 
     # -- static help -------------------------------------------------------
     @staticmethod
     def help_text() -> str:
         return (
             "**Grizzly SMS Commands**\n"
-            "- `!grizzly <service>` - request a number (e.g. `wx`)\n"
-            "- `!grizzly <service> <country>` - request for a specific country\n"
-            "- `!grizzly <service> <country> <max_price>` - cap the price (e.g. `2.0`)\n"
+            "- `!grizzly <service>` - request a number (cheapest country)\n"
+            "- `!grizzly <service> <max_price>` - cap the price (e.g. `2.0`)\n"
             "- `!grizzly status2 <activation_id>` - fetch full SMS + code (JSON v2)\n"
             "- `!grizzly status <activation_id>` - fetch activation status\n"
             "- `!grizzly setstatus <id> <status>` - -1 cancel, 1 ready, 3 wait-code,\n"
@@ -532,15 +676,22 @@ class GrizzlyBot:
             "- `!grizzly countries` - list supported countries\n"
             "- `!grizzly prices [<service> [<country>]]` - show prices by country\n"
             "- `!grizzly topup` - show a USDT (Tron) top-up address\n"
+            "- `!grizzly auth add <id>` / `remove <id>` / `list` - (admin) manage access\n"
+            "- `!grizzly admin list` / `add` / `remove` - (admin) manage admin ids\n"
             "- `!grizzly stop` - cancel active number requests\n"
             ""
-            "Example: `!grizzly wx 62 2.0`\n"
+            "Example: `!grizzly wx 2.0`\n"
         )
 
     # -- acquisition -------------------------------------------------------
-    async def _start_acquisition(self, ctx, service: str, country: str,
+    async def _start_acquisition(self, ctx, service: str,
                                  max_price: str) -> None:
         cap = float(max_price or self.config.max_price_default)
+
+        # Access gate.
+        if not self._require_authenticated(ctx, service):
+            return
+
         # Take a pool slot; if the bot is stopped, bail out.
         if self._stop_requested:
             await ctx.send("⏹️ Bot is stopping — request not started.")
@@ -550,11 +701,29 @@ class GrizzlyBot:
             self._sem.release()
             await ctx.send("⏹️ Bot is stopping — request not started.")
             return
-        self.grizzly.set_target(
-            service,
-            country if country != "country" else self.config.default_country,
-            str(cap),
-        )
+
+        # Cheapest-country selection: ask Grizzly for prices and pick the
+        # cheapest country (respecting the price cap). Fall back to the default
+        # country if prices are unavailable or nothing is in range.
+        target = self.config.default_country
+        fallback_price = cap
+        try:
+            cheapest = await asyncio.to_thread(
+                self.grizzly.cheapest_country, service, "" if not max_price else str(cap)
+            )
+        except requests.RequestException as e:
+            self._sem.release()
+            await ctx.send(f"❌ price lookup failed: {e}")
+            return
+        if cheapest:
+            target, _name, price = cheapest
+            # Don't cap lower than Grizzly's cheapest price — the cap only
+            # excludes pricier options.
+            fallback_price = max(price, cap)
+            LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
+                     service, target, price, fallback_price)
+
+        self.grizzly.set_target(service, target, str(fallback_price))
 
         # Balance gate: if we cannot even cover the price cap, tell the user to
         # top up and show the address. No auto-retry — they re-run later.
@@ -565,38 +734,63 @@ class GrizzlyBot:
             await ctx.send(f"❌ balance check failed: {e}")
             return
 
-        if balance < cap:
+        if balance < fallback_price:
             self._sem.release()
             await ctx.send(
                 f"⚠️ Balance is `{balance:.2f}`, the requested price cap is "
-                f"`{cap:.2f}` — not enough to request a number right now."
+                f"`{fallback_price:.2f}` — not enough to request a number right now."
             )
             await self._cmd_topup(ctx)
             return
 
         await ctx.send(
             f"🔄 Requesting number for `{service}`"
-            + (f" (country {country}, max {max_price})" if country or max_price else "")
+            + (f" (max {max_price})" if max_price else "")
+            + (f" → cheapest: country {target}" if cheapest and target != self.config.default_country else "")
             + f" — @{ctx.author.username}"
         )
 
         acquisition = await acquire(self.grizzly, self.config, cap=cap)
         # Always release the slot, then post back.
         self._sem.release()
-        if acquisition.error is None:
-            await self._post_number(acquisition)
-        else:
-            await self._post_error(acquisition, cap)
+        if acquisition.error is not None:
+            await self._post_error(acquisition, fallback_price)
+            return
+
+        # Number acquired — hand it to the SMS monitor, then relay the outcome.
+        monitor = await _sms_monitor(
+            self.grizzly, self.config,
+            activation_id=acquisition.activation_id,
+            country=acquisition.country, service=acquisition.service,
+            phone_number=acquisition.phone_number,
+        )
+        await self._post_number(monitor)
 
     # -- post-back helpers -------------------------------------------------
     async def _post_number(self, acquisition) -> None:
-        await self._safe_post(
-            f"✅ **Number acquired**\\n"
-            f"Service: `{acquisition.service}`\\n"
-            f"Activation: `{acquisition.activation_id}`\\n"
-            f"Phone: `{acquisition.phone_number}`\\n"
-            f"(polled {acquisition.poll_count} time(s))"
-        )
+        if acquisition.cancelled:
+            await self._safe_post(
+                f"❌ **Timed out** for `{acquisition.service}` "
+                f"(id `{acquisition.activation_id}`): no code within "
+                f"{self.config.sms_timeout_seconds:.0f}s — auto-cancelled "
+                f"to save balance. (polled {acquisition.poll_count} time(s))"
+            )
+        elif acquisition.code is not None:
+            await self._safe_post(
+                f"✅ **Code received**\\n"
+                f"Service: `{acquisition.service}`\\n"
+                f"Activation: `{acquisition.activation_id}`\\n"
+                f"Phone: `{acquisition.phone_number}\\n"
+                f"Code: `{acquisition.code}`\\n"
+                + (f"SMS: `{acquisition.sms}\\n" if acquisition.sms else "")
+                + f"(polled {acquisition.poll_count} time(s))"
+            )
+        else:
+            await self._safe_post(
+                f"❓ **No code** for `{acquisition.service}` "
+                f"(id `{acquisition.activation_id}`), phone "
+                f"`{acquisition.phone_number}` (polled {acquisition.poll_count} time(s))"
+            )
         await self._post_balance()
 
     async def _post_error(self, acquisition, cap) -> None:
@@ -674,6 +868,8 @@ class GrizzlyBot:
         await ctx.send(f"💵 Prices: `{json.dumps(prices)}`")
 
     async def _cmd_status(self, ctx, variant, args) -> None:
+        if not self._require_admin(ctx):
+            return
         activation_id = args[0] if args else ""
         if not activation_id:
             await ctx.send("Provide an activation id: `!grizzly status2 12345`")
@@ -690,6 +886,8 @@ class GrizzlyBot:
             await ctx.send(f"❌ status request failed: {e}")
 
     async def _cmd_setstatus(self, ctx, args) -> None:
+        if not self._require_admin(ctx):
+            return
         if len(args) < 2:
             await ctx.send("Provide id and status: `!grizzly setstatus <id> <1|3|6>`")
             return
@@ -704,6 +902,7 @@ class GrizzlyBot:
             return
         await ctx.send(f"🔄 setStatus ({activation_id}/{status}): `{res}`")
 
+    # -- topup -------------------------------------------------------------
     async def _cmd_topup(self, ctx, args=None) -> None:
         coin = args[0] if args and len(args) > 0 else "usdt"
         network = args[1] if args and len(args) > 1 else "tron"
@@ -721,12 +920,54 @@ class GrizzlyBot:
             "Funds are credited automatically for amounts starting from 50 USD."
         )
 
-    # -- admin -------------------------------------------------------------
-    def _is_admin(self, ctx) -> bool:
-        """Admin-only guard: the caller's Fluxer account id must be listed."""
-        account_id = str(getattr(ctx.author, "id", ""))
-        return account_id in self.admin_ids
+    # -- auth --------------------------------------------------------------
+    async def _cmd_auth(self, ctx, args=None) -> None:
+        """Admin-only: manage the set of users allowed to use the bot.
 
+        `!grizzly auth add <id>` / `remove <id>` manage the allowlist at
+        runtime; `!grizzly auth list` shows it. When the allowlist is empty the
+        bot is open to everyone. Runtime edits are in-memory (survive a restart
+        only if the list is also in `config.json`).
+        """
+        if not self._require_admin(ctx):
+            return
+        args = args or []
+        if not args:
+            await ctx.send(
+                "**Grizzly Auth Commands**\n"
+                "- `!grizzly auth list` - list allowed account ids\n"
+                "- `!grizzly auth add <id>` - allow a user (runtime)\n"
+                "- `!grizzly auth remove <id>` - remove a user (runtime)\n"
+                "When the list is empty the bot accepts everyone."
+            )
+            return
+
+        action = args[0].lower()
+        if action == "list":
+            allowed = ", ".join(self.authenticated_ids) or "(none — open to all)"
+            return await ctx.send(f"🔑 Allowed account ids ({len(self.authenticated_ids)}): `{allowed}`")
+
+        if action == "add":
+            if not args[1]:
+                return await ctx.send("Provide an id: `!grizzly auth add <id>`")
+            new_id = str(args[1]).strip()
+            if new_id in self.authenticated_ids:
+                return await ctx.send(f"`{new_id}` is already allowed.")
+            self.authenticated_ids.add(new_id)
+            return await ctx.send(f"✅ Allowed `{new_id}` ({len(self.authenticated_ids)} total).")
+
+        if action == "remove":
+            if not args[1]:
+                return await ctx.send("Provide an id: `!grizzly auth remove <id>`")
+            old_id = str(args[1]).strip()
+            if old_id not in self.authenticated_ids:
+                return await ctx.send(f"`{old_id}` is not allowed.")
+            self.authenticated_ids.discard(old_id)
+            return await ctx.send(f"✅ Removed `{old_id}` ({len(self.authenticated_ids)} total).")
+
+        return await ctx.send(f"Unknown auth subcommand `{action}`.")
+
+    # -- admin -------------------------------------------------------------
     async def _cmd_admin(self, ctx, args=None) -> None:
         """Admin-only commands (mirrors Fluxcord's ``AdminAccountIds``).
 
@@ -781,9 +1022,10 @@ class GrizzlyBot:
             level=self.config.log_level,
             format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
         )
-        LOG.info("starting: default country=%s price=%s workers=%d",
+        LOG.info("starting: default country=%s price=%s workers=%d auth=%s",
                  self.config.default_country, self.config.max_price_default,
-                 self.config.workers)
+                 self.config.workers,
+                 "open" if not self.authenticated_ids else "allowlist")
 
         def shutdown(_sig, _frame) -> None:
             LOG.info("shutdown requested")
