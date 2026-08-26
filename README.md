@@ -168,8 +168,10 @@ in real secrets before deploying.
 || `max_request_interval` | no | `5` | Max pause after an HTTP error |
 || `log_level` | no | `INFO` | `INFO` or `DEBUG` |
 || `sms_timeout_seconds` | no | `300` | Seconds to wait for a code before auto-cancelling an activation |
+|| `message_ttl_seconds` | no | `30` | Seconds after a bot message is sent before it is auto-deleted; `0` disables |
 || `admin_account_ids` | no | `[]` | JSON list of Fluxer user ids granted admin commands (`auth`, `admin`, `status`, `setstatus`) |
 || `authenticated_account_ids` | no | `[]` | JSON list of Fluxer user ids allowed to request numbers; empty = everyone |
+|| `confirmation_required` | no | `false` | Post a ✅/❌ confirmation before requesting a number |
 
 > You only need to fill in the first three. The others are listed here for
 > reference; leave them at their defaults unless you have a reason to override.
