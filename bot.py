@@ -136,6 +136,9 @@ DEFAULT_CONFIG = {
     # When true, `!grizzly <service>` posts a confirmation message asking the
     # user to react before a number is requested (no confirm = always buy).
     "confirmation_required": False,
+    # Seconds after a bot-posted message is sent before it is deleted to keep
+    # the channel tidy. Set to 0 to disable automatic deletion.
+    "message_ttl_seconds": 30,
 }
 
 
@@ -207,6 +210,9 @@ class Config:
     admin_account_ids: tuple[str, ...] = ()
     authenticated_account_ids: tuple[str, ...] = ()
     confirmation_required: bool = False
+    # Seconds after a bot-posted message is sent before it is deleted to keep
+    # the channel tidy. 0 disables automatic deletion.
+    message_ttl_seconds: float = 30.0
 
     @classmethod
     def from_file(cls, path: str = CONFIG_PATH) -> "Config":
@@ -261,6 +267,7 @@ class Config:
                     str(x).strip() for x in (merged["authenticated_account_ids"] or []) if x
                 ),
                 confirmation_required=bool(merged["confirmation_required"]),
+                message_ttl_seconds=float(merged["message_ttl_seconds"]),
             )
         except (ValueError, TypeError) as e:
             raise ValueError(f"invalid config file value: {e}") from e
@@ -640,6 +647,13 @@ class GrizzlyBot:
         self.bot = Bot(command_prefix=config.command_prefix,
                        intents=Intents.default() | Intents.MESSAGE_CONTENT,
                        api_url=api_url)
+        # Message expiry: every bot-posted message is scheduled for deletion
+        # after `message_ttl_seconds`. All sends funnel through two fluxer
+        # boundaries -- `Message.send` (the `ctx.send(...)` command replies)
+        # and `Channel.send` (channels from `_safe_post`, the confirmation
+        # prompt, and browse/page-turning) -- so we wrap those once here to
+        # cover every message without touching each call site.
+        self._patch_send_expiry()
         # Bounded pool: at most ``workers`` acquisitions running at once. Each
         # running slot corresponds to one active number request.
         self._sem = asyncio.Semaphore(config.workers)
@@ -666,6 +680,72 @@ class GrizzlyBot:
         # channel; a bare number in the channel advances it.
         self._browse: dict[str, _Browse] = {}
         self._register(config.command_name)
+
+    # -- message expiry ----------------------------------------------------
+    def _patch_send_expiry(self) -> None:
+        """Wrap the two fluxer send boundaries to auto-delete bot messages.
+
+        Every message the bot sends ultimately goes through exactly one of two
+        ``fluxer`` methods: :meth:`Message.send` (what ``ctx.send(...)`` and
+        ``command_msg.send(...)`` invoke) or :meth:`Channel.send` (channels
+        fetched by ``fetch_channel`` / ``_get_channel`` and used by
+        ``_safe_post``, the confirmation prompt, and the browse/page-turning
+        helpers). Wrapping both here means every bot message is scheduled for
+        deletion after ``message_ttl_seconds`` without editing a single call
+        site.
+
+        The original coroutine is kept and awaited so behaviour is identical;
+        we only add an ``asyncio.call_later`` scheduled deletion and swallow
+        the resulting ``NotFound`` once the message has gone.
+        """
+        import fluxer.models.channel
+        import fluxer.models.message
+
+        ttl = self.config.message_ttl_seconds
+        if ttl <= 0:
+            return
+        LOG.info("message expiry enabled: bot messages auto-delete after %.0fs", ttl)
+
+        def _schedule_delete(msg, loop) -> None:
+            try:
+                msg_id = getattr(msg, "id", None)
+                if not msg_id:
+                    return
+                # Already gone (deleted by a prior turn / by the user): nothing
+                # to do. Scheduling a delete against a missing message would
+                # raise NotFound, so skip it.
+                loop.call_later(ttl, msg.delete)
+            except Exception:  # noqa: BLE001 — a failed schedule must never break a send
+                pass
+
+        async def _sent_delete(original, *args, **kwargs):
+            msg = await original(*args, **kwargs)
+            try:
+                _schedule_delete(msg, asyncio.get_event_loop())
+            except RuntimeError:
+                pass
+            return msg
+
+        # Wrap Channel.send (covers fetch_channel().send / _get_channel().send).
+        def _wrap_channel(cls):
+            original_send = cls.send
+
+            async def send(self, *args, **kwargs):
+                return await _sent_delete(original_send, self, *args, **kwargs)
+
+            cls.send = send
+            return original_send
+
+        def _wrap_message(cls):
+            original_send = cls.send
+
+            async def send(self, *args, **kwargs):
+                return await _sent_delete(original_send, self, *args, **kwargs)
+
+            cls.send = send
+
+        _wrap_channel(fluxer.models.channel.Channel)
+        _wrap_message(fluxer.models.message.Message)
 
     # -- auth helpers ------------------------------------------------------
     def _is_admin(self, ctx) -> bool:
