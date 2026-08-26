@@ -814,8 +814,17 @@ class GrizzlyBot:
         # Cheapest-country selection: ask Grizzly for prices and pick the
         # cheapest country (respecting the price cap). Fall back to the default
         # country if prices are unavailable or nothing is in range.
+        #
+        # `request_price` is the maxPrice actually sent to Grizzly; `gate_price`
+        # is the balance threshold. They are kept separate because when no price
+        # is known we must not send maxPrice=0 (Grizzly returns nothing -> the
+        # acquisition just times out), yet the balance gate must not use the
+        # cap as a ceiling either (comparing against 999 would reject every
+        # request the API would have accepted). The default country request then
+        # carries no maxPrice, so Grizzly returns the service's real list price.
         target = self.config.default_country
-        fallback_price = cap
+        request_price = cap
+        gate_price = cap if max_price else 0.0
         try:
             cheapest = await asyncio.to_thread(
                 self.grizzly.cheapest_country, service, "" if not max_price else str(cap)
@@ -829,16 +838,17 @@ class GrizzlyBot:
             # The price cap is the highest the user is willing to pay; the
             # country's actual list price is the lowest we must allow. We set
             # maxPrice = min(cap, price) so the number request stays inside
-            # the user's budget while still allowing the chosen country. With
-            # no explicit cap (cap == 0 here) the service's list price is the
-            # real charge, so the balance gate below compares against that.
-            fallback_price = min(cap, price)
+            # the user's budget while still allowing the chosen country.
+            request_price = min(cap, price)
+            # The user can never be charged more than the chosen country's
+            # list price, so that becomes the balance threshold.
+            gate_price = request_price
             LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
-                     service, target, price, fallback_price)
+                     service, target, price, gate_price)
 
-        self.grizzly.set_target(service, target, str(fallback_price))
+        self.grizzly.set_target(service, target, str(request_price))
 
-        # Balance gate: if we cannot even cover the price cap, tell the user to
+        # Balance gate: if we cannot even cover the threshold, tell the user to
         # top up and show the address. No auto-retry — they re-run later.
         try:
             balance = await asyncio.to_thread(self.grizzly.get_balance_float)
@@ -847,11 +857,11 @@ class GrizzlyBot:
             await ctx.send(f"❌ balance check failed: {e}")
             return
 
-        if balance < fallback_price:
+        if balance < gate_price:
             self._sem.release()
             await ctx.send(
                 f"⚠️ Balance is `{balance:.2f}`, the requested price cap is "
-                f"`{fallback_price:.2f}` — not enough to request a number right now."
+                f"`{gate_price:.2f}` — not enough to request a number right now."
             )
             await self._cmd_topup(ctx)
             return
@@ -872,7 +882,7 @@ class GrizzlyBot:
                 " number for " + ctx.author.username +
                 (" (max " + max_price + ")") if max_price else "" +
                 " in " + _country_name(target, cheapest[1] if cheapest else "") +
-                " for up to " + f"{fallback_price:.2f}" +
+                " for up to " + f"{gate_price:.2f}" +
                 ". ✅ = buy, ❌ = cancel."
             )
             if not proceed:
@@ -885,7 +895,7 @@ class GrizzlyBot:
         # Always release the slot, then post back.
         self._sem.release()
         if acquisition.error is not None:
-            await self._post_error(acquisition, fallback_price)
+            await self._post_error(acquisition, request_price)
             return
 
         # Number acquired — register it so `stop` knows about it (with its
@@ -894,7 +904,7 @@ class GrizzlyBot:
         self._active[acquisition.activation_id] = Acquisition(
             acquisition.activation_id, acquisition.phone_number,
             service=acquisition.service, country=acquisition.country,
-            cost=fallback_price,
+            cost=request_price,
         )
         monitor = await _sms_monitor(
             self.grizzly, self.config,
@@ -902,10 +912,10 @@ class GrizzlyBot:
             country=acquisition.country, service=acquisition.service,
             phone_number=acquisition.phone_number,
         )
-        # The number was paid for at `fallback_price`; carry it onto the
+        # The number was paid for at `request_price`; carry it onto the
         # monitor result so every feedback path (timed-out, code, no-code)
         # can report the real amount spent.
-        monitor.cost = fallback_price
+        monitor.cost = request_price
         # Drop the registration now the number is done.
         with self._active_lock:
             self._active.pop(acquisition.activation_id, None)
@@ -966,11 +976,11 @@ class GrizzlyBot:
         elif acquisition.code is not None:
             await self._safe_post(
                 f"✅ **Code received**\\n"
-                f"Service: `{acquisition.service}`\\n"
-                f"Activation: `{acquisition.activation_id}`\\n"
-                f"Phone: `{acquisition.phone_number}\\n"
-                f"Code: `{acquisition.code}`\\n"
-                + (f"SMS: `{acquisition.sms}\\n" if acquisition.sms else "")
+                f"Service: `{acquisition.service.replace(chr(96), chr(92)+chr(96))}`\\n"
+                f"Activation: `{acquisition.activation_id.replace(chr(96), chr(92)+chr(96))}`\\n"
+                f"Phone: `{acquisition.phone_number.replace(chr(96), chr(92)+chr(96))}\\n"
+                f"Code: `{acquisition.code.replace(chr(96), chr(92)+chr(96))}\\n"
+                + (f"SMS: `{acquisition.sms.replace(chr(96), chr(92)+chr(96))}\\n" if acquisition.sms else "")
                 + f"Cost: `{acquisition.cost:.2f}`, polled {acquisition.poll_count} time(s))"
             )
         else:
