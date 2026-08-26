@@ -53,8 +53,8 @@ import json
 import logging
 import os
 import signal
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Optional, Any
 
 import fluxer
 import requests
@@ -83,7 +83,54 @@ DEFAULT_CONFIG = {
     "request_timeout_seconds": 10.0,
     "max_request_interval": 5.0,
     "log_level": "INFO",
+    # Fluxer self-hosting (Fluxcord-style). Empty = use the public Fluxer
+    # network. `fluxer_api_base_url` is resolved through
+    # `.well-known/fluxer` to find the `api`/`media`/`webapp` endpoints; leave
+    # `fluxer_media_base_url` empty to inherit the resolved `media` endpoint.
+    # `admin_account_ids` is a JSON list of Fluxer user IDs granted the admin
+    # commands (`!grizzly admin ...`).
+    "fluxer_api_base_url": "",
+    "fluxer_media_base_url": "",
+    "admin_account_ids": [],
 }
+
+
+def _normalize_api_base(base: str) -> str:
+    """Ensure a Fluxer API base ends in ``/v1`` (fluxer.py appends paths)."""
+    base = base.rstrip("/")
+    return f"{base}/v1" if not base.endswith("/v1") else base
+
+
+def _resolve_fluxer_endpoints(bootstrap: str) -> dict:
+    """Discover Fluxer endpoints via ``.well-known/fluxer``.
+
+    Fluxcord (https://github.com/Fluxcord-Bot/core) uses the same pattern: a
+    ``FluxerAPIBaseURL`` plus a ``.well-known/fluxer`` fetch that returns the
+    ``api`` / ``media`` (CDN) / ``webapp`` endpoints. This lets a deployment
+    point at a self-hosted Fluxer without hard-coding every URL, and mirrors
+    the public defaults when discovery fails.
+    """
+    bootstrap = bootstrap or "https://api.fluxer.app"
+    defaults = {
+        "api": _normalize_api_base(bootstrap),
+        "media": "https://fluxerusercontent.com",
+        "webapp": "https://fluxer.app",
+    }
+    url = f"{bootstrap.rstrip('/')}/.well-known/fluxer"
+    try:
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        endpoints = resp.json().get("endpoints", {}) or {}
+        return {
+            "api": _normalize_api_base(
+                endpoints.get("api") or f"{bootstrap.rstrip('/')}/v1"
+            ),
+            "media": endpoints.get("media") or defaults["media"],
+            "webapp": endpoints.get("webapp") or defaults["webapp"],
+        }
+    except requests.RequestException as e:
+        LOG.debug("Fluxer well-known discovery failed (%s); using defaults", e)
+        return defaults
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +152,13 @@ class Config:
     default_country: str = ""
     max_price_default: str = "999"
     log_level: str = "INFO"
+    # Fluxer self-hosting knobs (mirroring Fluxcord's config pattern). When
+    # empty, fluxer.py falls back to its own default (the public
+    # https://api.fluxer.app/v1). These let the bot target a self-hosted or
+    # regional Fluxer API instead.
+    fluxer_api_base_url: str = ""
+    fluxer_media_base_url: str = ""
+    admin_account_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_file(cls, path: str = CONFIG_PATH) -> "Config":
@@ -148,6 +202,11 @@ class Config:
                 max_request_interval=float(merged["max_request_interval"]),
                 workers=int(merged["threads"]),
                 log_level=str(merged["log_level"]),
+                fluxer_api_base_url=str(merged["fluxer_api_base_url"]).strip(),
+                fluxer_media_base_url=str(merged["fluxer_media_base_url"]).strip(),
+                admin_account_ids=tuple(
+                    str(x).strip() for x in (merged["admin_account_ids"] or []) if x
+                ),
             )
         except (ValueError, TypeError) as e:
             raise ValueError(f"invalid config file value: {e}") from e
@@ -383,12 +442,26 @@ class GrizzlyBot:
             config.grizzly_api_key, config.grizzly_api_url, config.request_timeout,
             crypto_wallet_url=config.grizzly_crypto_wallet_url,
         )
+        # Fluxer API base. Empty -> fluxer.py uses its own default (public
+        # Fluxer network). When `fluxer_api_base_url` is set, `from_file` has
+        # already run `.well-known/fluxer` discovery so `fluxer_api_base_url`
+        # points at the resolved API endpoint.
+        self.fluxer_endpoints = _resolve_fluxer_endpoints(config.fluxer_api_base_url)
+        api_url = (
+            self.fluxer_endpoints["api"]
+            if self.fluxer_endpoints["api"]
+            else None
+        )
         self.bot = Bot(command_prefix=config.command_prefix,
-                       intents=Intents.default() | Intents.MESSAGE_CONTENT)
+                       intents=Intents.default() | Intents.MESSAGE_CONTENT,
+                       api_url=api_url)
         # Bounded pool: at most ``workers`` acquisitions running at once. Each
         # running slot corresponds to one active number request.
         self._sem = asyncio.Semaphore(config.workers)
         self._stop_requested = False
+        # Live admin set (base list comes from config; runtime edits mutate
+        # this, not the frozen Config).
+        self.admin_ids = set(config.admin_account_ids)
         self._register(config.command_name)
 
     def _register(self, command_name: str) -> None:
@@ -427,6 +500,9 @@ class GrizzlyBot:
                 return
             if sub == "topup":
                 await self._cmd_topup(ctx, tokens[2:])
+                return
+            if sub == "admin":
+                await self._cmd_admin(ctx, tokens[2:])
                 return
             # !grizzly <service> [<country>] [<max_price>]
             service = tokens[1]
@@ -636,6 +712,58 @@ class GrizzlyBot:
             f"`{address}`:\n\n"
             "Funds are credited automatically for amounts starting from 50 USD."
         )
+
+    # -- admin -------------------------------------------------------------
+    def _is_admin(self, ctx) -> bool:
+        """Admin-only guard: the caller's Fluxer account id must be listed."""
+        account_id = str(getattr(ctx.author, "id", ""))
+        return account_id in self.admin_ids
+
+    async def _cmd_admin(self, ctx, args=None) -> None:
+        """Admin-only commands (mirrors Fluxcord's ``AdminAccountIds``).
+
+        `!grizzly admin add <id>` / `!grizzly admin remove <id>` manage the
+        admin list at runtime; `!grizzly admin list` shows it. Runtime edits
+        are in-memory (survive a restart only if the list is also in
+        `config.json`).
+        """
+        if not self._is_admin(ctx):
+            await ctx.send("🚫 Admins only.")
+            return
+
+        args = args or []
+        if not args:
+            return await ctx.send(
+                "**Grizzly Admin Commands**\n"
+                "- `!grizzly admin list` - list admin account ids\n"
+                "- `!grizzly admin add <id>` - add an admin id (runtime)\n"
+                "- `!grizzly admin remove <id>` - remove an admin id (runtime)"
+            )
+
+        action = args[0].lower()
+        if action == "list":
+            admins = ", ".join(self.admin_ids) or "(none)"
+            return await ctx.send(f"👑 Admin account ids ({len(self.admin_ids)}): `{admins}`")
+
+        if action == "add":
+            if not args[1]:
+                return await ctx.send("Provide an admin id: `!grizzly admin add <id>`")
+            new_id = str(args[1]).strip()
+            if new_id in self.admin_ids:
+                return await ctx.send(f"`{new_id}` is already an admin.")
+            self.admin_ids.add(new_id)
+            return await ctx.send(f"✅ Added admin `{new_id}` ({len(self.admin_ids)} total).")
+
+        if action == "remove":
+            if not args[1]:
+                return await ctx.send("Provide an admin id: `!grizzly admin remove <id>`")
+            old_id = str(args[1]).strip()
+            if old_id not in self.admin_ids:
+                return await ctx.send(f"`{old_id}` is not an admin.")
+            self.admin_ids.discard(old_id)
+            return await ctx.send(f"✅ Removed admin `{old_id}` ({len(self.admin_ids)} total).")
+
+        return await ctx.send(f"Unknown admin subcommand `{action}`.")
 
     # -- runtime -----------------------------------------------------------
     def run(self) -> None:

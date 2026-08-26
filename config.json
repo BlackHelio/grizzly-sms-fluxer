@@ -10,5 +10,10 @@
     "poll_interval": 1.0,
     "request_timeout_seconds": 10.0,
     "max_request_interval": 5.0,
-    "log_level": "INFO"
+    "log_level": "INFO",
+    "admin_account_ids": [
+        ""
+    ],
+    "fluxer_api_base_url": "",
+    "fluxer_media_base_url": ""
 }
