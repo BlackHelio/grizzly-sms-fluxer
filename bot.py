@@ -717,9 +717,13 @@ class GrizzlyBot:
             return
         if cheapest:
             target, _name, price = cheapest
-            # Don't cap lower than Grizzly's cheapest price — the cap only
-            # excludes pricier options.
-            fallback_price = max(price, cap)
+            # The price cap is the highest the user is willing to pay; the
+            # country's actual list price is the lowest we must allow. We set
+            # maxPrice = min(cap, price) so the number request stays inside
+            # the user's budget while still allowing the chosen country. With
+            # no explicit cap (cap == 0 here) the service's list price is the
+            # real charge, so the balance gate below compares against that.
+            fallback_price = min(cap, price)
             LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
                      service, target, price, fallback_price)
 
