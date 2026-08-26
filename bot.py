@@ -86,6 +86,7 @@ DEFAULT_CONFIG = {
     "grizzly_default_country": "",
     "grizzly_max_price": "999",
     "threads": 2,
+    "acquisition_timeout_seconds": 120.0,
     "poll_interval": 1.0,
     "request_timeout_seconds": 10.0,
     "max_request_interval": 5.0,
@@ -158,6 +159,7 @@ class Config:
     request_timeout: float
     max_request_interval: float
     workers: int
+    acquisition_timeout_seconds: float = 120.0
     command_prefix: str = "!"
     command_name: str = "grizzly"
     default_country: str = ""
@@ -214,6 +216,7 @@ class Config:
                 request_timeout=float(merged["request_timeout_seconds"]),
                 max_request_interval=float(merged["max_request_interval"]),
                 workers=int(merged["threads"]),
+                acquisition_timeout_seconds=float(merged["acquisition_timeout_seconds"]),
                 sms_timeout_seconds=float(merged["sms_timeout_seconds"]),
                 log_level=str(merged["log_level"]),
                 fluxer_api_base_url=str(merged["fluxer_api_base_url"]).strip(),
@@ -451,7 +454,7 @@ async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
     ``NO_NUMBERS`` (and any other non-terminal body) is transient: Grizzly keeps
     the request open and returns a number on a later poll, so we keep polling.
     The hard timeout is imposed by :func:`acquire` (``asyncio.wait_for``), which
-    cancels this coroutine when ``cap`` elapses.
+    cancels this coroutine when ``timeout`` elapses.
     """
     sleep_time = config.poll_interval
     poll_count = 0
@@ -473,15 +476,15 @@ async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
 
 
 async def acquire(grizzly: GrizzlyClient, config: Config,
-                  cap: float = 120.0) -> Acquisition:
+                  timeout: float = 120.0) -> Acquisition:
     """Poll Grizzly until a number is acquired or the timeout elapses.
 
     Blocking HTTP runs via :func:`asyncio.to_thread` so the event loop stays
-    responsive. ``asyncio.wait_for`` imposes the hard ``cap`` and cancels the
+    responsive. ``asyncio.wait_for`` imposes the hard ``timeout`` and cancels the
     underlying poll coroutine on timeout.
     """
     try:
-        return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=cap)
+        return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=timeout)
     except asyncio.TimeoutError:
         return Acquisition(error="timeout", service=grizzly.service,
                            country=grizzly.country)
@@ -754,7 +757,7 @@ class GrizzlyBot:
             + f" — @{ctx.author.username}"
         )
 
-        acquisition = await acquire(self.grizzly, self.config, cap=cap)
+        acquisition = await acquire(self.grizzly, self.config, timeout=config.acquisition_timeout_seconds)
         # Always release the slot, then post back.
         self._sem.release()
         if acquisition.error is not None:
