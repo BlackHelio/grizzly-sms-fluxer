@@ -71,6 +71,7 @@ Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy
 | `!grizzly wx` | Request a number for service `wx` (Apple) |
 | `!grizzly wx 62` | …for country code 62 |
 | `!grizzly wx 62 2.0` | …with a price cap of 2.0 (skips anything pricier) |
+| `!g` | alias for `!grizzly` (same subcommands) |
 || `!grizzly status 583924716` | (admin) Fetch activation status (`STATUS_OK:<code>`) |
 || `!grizzly status2 583924716` | (admin) Fetch full SMS + code (JSON v2) |
 || `!grizzly setstatus 583924716 3` | (admin) Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |

@@ -826,6 +826,13 @@ class GrizzlyBot:
             max_price = tokens[2] if len(tokens) > 2 else ""
             await self._start_acquisition(ctx, service, max_price)
 
+        # `!g` is a short alias for `!grizzly`; the alias must not shadow the
+        # `getServicesList`/`getStatusV2`-style `g...` lookups elsewhere, so it
+        # points at the exact same handler above.
+        @self.bot.command("g")
+        async def _g_alias(ctx) -> None:
+            return await grizzly(ctx)
+
         # Bare-number page turning: once a `!grizzly services`/`countries`
         # listing is browsing a channel, a bare number message advances it
         # (deleting the old page + the number message). Registered as a
@@ -904,6 +911,7 @@ class GrizzlyBot:
             "- `!grizzly auth add <id>` / `remove <id>` / `list` - (admin) manage access\n"
             "- `!grizzly admin list` / `add` / `remove` - (admin) manage admin ids\n"
             "- `!grizzly stop` - cancel active number requests\n"
+            "- `!g` - alias for `!grizzly`\n"
             ""
             "Example: `!grizzly wx 2.0`\n"
         )
