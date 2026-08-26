@@ -59,6 +59,7 @@ import json
 import logging
 import os
 import signal
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -465,6 +466,7 @@ class Acquisition:
     country: str = ""
     poll_count: int = 0
     error: Optional[str] = None
+    cost: float = 0.0
     # populated by the monitor
     code: Optional[str] = None
     sms: Optional[str] = None
@@ -605,6 +607,12 @@ class GrizzlyBot:
         # Live authenticated set (users allowed to use the bot). Empty =
         # everyone. Runtime edits mutate this, not the frozen Config.
         self.authenticated_ids = set(config.authenticated_account_ids)
+        # Active number requests, keyed by activation id -> Acquisition.
+        # Tracks every number currently being polled so `stop` can cancel and
+        # report each one. Guarded by a lock: monitors update their entry from
+        # their own thread while the loop stops them from the main thread.
+        self._active: dict[str, Acquisition] = {}
+        self._active_lock = threading.Lock()
         self._register(config.command_name)
 
     # -- auth helpers ------------------------------------------------------
@@ -652,7 +660,7 @@ class GrizzlyBot:
                 await ctx.send(self.help_text())
                 return
             if sub == "stop":
-                self._cmd_stop(ctx)
+                await self._cmd_stop(ctx)
                 return
             if sub == "balance":
                 await self._cmd_balance(ctx)
@@ -787,13 +795,23 @@ class GrizzlyBot:
             await self._post_error(acquisition, fallback_price)
             return
 
-        # Number acquired — hand it to the SMS monitor, then relay the outcome.
+        # Number acquired — register it so `stop` knows about it (with its
+        # cost) and track whether it's still active, then hand it to the SMS
+        # monitor and relay the outcome.
+        self._active[acquisition.activation_id] = Acquisition(
+            acquisition.activation_id, acquisition.phone_number,
+            service=acquisition.service, country=acquisition.country,
+            cost=fallback_price,
+        )
         monitor = await _sms_monitor(
             self.grizzly, self.config,
             activation_id=acquisition.activation_id,
             country=acquisition.country, service=acquisition.service,
             phone_number=acquisition.phone_number,
         )
+        # Drop the registration now the number is done.
+        with self._active_lock:
+            self._active.pop(acquisition.activation_id, None)
         await self._post_number(monitor)
 
     # -- post-back helpers -------------------------------------------------
@@ -850,12 +868,46 @@ class GrizzlyBot:
             LOG.warning("post to channel failed: %s", e)
 
     # -- stop --------------------------------------------------------------
-    def _cmd_stop(self, ctx) -> None:
+    async def _cmd_stop(self, ctx) -> None:
+        # Snapshot the active numbers under the lock so we can cancel each one
+        # and report it, even if a monitor mutates the dict concurrently.
+        with self._active_lock:
+            active = dict(self._active)
+
+        # Ask every active number to cancel itself (sets status -1 with the
+        # cost we already paid).
+        cancelled_cost = 0.0
+        report = []
+        for activation_id, acq in active.items():
+            try:
+                await asyncio.to_thread(
+                    self.grizzly.set_status, activation_id, "-1"
+                )
+                cancelled_cost += acq.cost
+                report.append(
+                    f"• `{acq.service}` ({acq.country}) id `{activation_id}` "
+                    f"— paid `{acq.cost:.2f}`, cancelled"
+                )
+            except requests.RequestException as e:
+                report.append(
+                    f"• `{acq.service}` id `{activation_id}` — "
+                    f"cancel failed: {e}"
+                )
+            self._active.pop(activation_id, None)
+
         self._stop_requested = True
         try:
             asyncio.get_running_loop().stop()
         except RuntimeError:
             pass
+
+        if not report:
+            await ctx.send("✅ No active number requests to stop.")
+            return
+
+        report.append(f"Total cancelled: `{len(report)} number(s)`, "
+                     f"`{cancelled_cost:.2f}` spent")
+        await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
 
     # -- auxiliary commands ------------------------------------------------
     async def _cmd_balance(self, ctx) -> None:
