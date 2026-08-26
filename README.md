@@ -75,8 +75,12 @@ Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy
 || `!grizzly status2 583924716` | (admin) Fetch full SMS + code (JSON v2) |
 || `!grizzly setstatus 583924716 3` | (admin) Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |
 | `!grizzly balance` | Show account balance |
-| `!grizzly services` | List available services |
-| `!grizzly countries` | List supported countries |
+|| `!grizzly services` | List available services |
+|| `!grizzly services <page>` | List services on a page (e.g. `21`) |
+|| `!grizzly services <letter>` | List services starting with a letter (any case, e.g. `E`/`e`) |
+|| `!grizzly countries` | List supported countries |
+|| `!grizzly countries <page>` | List countries on a page (e.g. `21`) |
+|| `!grizzly countries <letter>` | List countries whose code/name starts with a letter (any case) |
 | `!grizzly prices wx 62` | Show prices (optionally filtered by service/country) |
 | `!grizzly auth list` | (admin) List allowed account ids |
 | `!grizzly auth add <id>` | (admin) Allow a user to use the bot |

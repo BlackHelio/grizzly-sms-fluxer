@@ -896,9 +896,9 @@ class GrizzlyBot:
             "- `!grizzly setstatus <id> <status>` - -1 cancel, 1 ready, 3 wait-code,\n"
             "  6 complete, 8 cancel\n"
             "- `!grizzly balance` - show account balance\n"
-            "- `!grizzly services [query] [page]` - list services (search + paginate)\n"
-            "- `!grizzly countries [query] [page]` - list countries (search + paginate)\n"
-            "  (saves the command; type a page number to jump pages)\n"
+            "- `!grizzly services [page|<letter>]` - list services (paginate or filter by first letter)\n"
+            "- `!grizzly countries [page|<letter>]` - list countries (paginate or filter by first letter)\n"
+            "  (saves the command; type a page number to jump pages, or a letter to filter)\n"
             "- `!grizzly prices [<service> [<country>]]` - show prices by country\n"
             "- `!grizzly topup` - show a USDT (Tron) top-up address\n"
             "- `!grizzly auth add <id>` / `remove <id>` / `list` - (admin) manage access\n"
@@ -1206,31 +1206,52 @@ class GrizzlyBot:
             return
         await ctx.send(f"💰 Balance: `{raw}`")
 
-    async def _cmd_services(self, ctx, args=None) -> None:
-        """List services with text search and pagination.
+    @staticmethod
+    def _classify_tokens(tokens: list[str]) -> tuple[str, str, int]:
+        """Split command tokens into ``(filter, page)``.
 
-        Usage:
-            `!grizzly services`                 page 1 of services
-            `!grizzly services whatsapp`        match "whatsapp" across code+name
-            `!grizzly services wx 3`            match on page 3 of the results
-            `<number>`                          after a listing, jump to that page
-
-        The ``args`` are the tokens after the ``services`` subcommand. The first
-        non-numeric token is the search query; a trailing integer is the page.
-        The listing is shown one page at a time (default page 1) and the command
-        message is removed; a following bare number advances through the pages.
+        A trailing integer selects the page; a trailing alphabetic token
+        selects a filter. A letter may be any case and is lower-cased for the
+        query, but its original case is preserved (``filter_case``) so the
+        header can show exactly what the user typed. Anything that is neither
+        digits nor letters is ignored. With no letter present the listing shows
+        the full set (the pre-1.1 behaviour); with a letter present it filters
+        to entries starting with that letter (case-insensitive).
         """
-        args = args or []
         query = ""
+        query_case = ""
         page = 1
-        for tok in args:
-            if not tok.isdigit():
-                query = tok
-            else:
+        for tok in tokens:
+            if tok.isdigit():
                 try:
                     page = int(tok)
                 except ValueError:
                     pass
+            elif tok.isalpha():
+                query = tok.lower()
+                query_case = tok
+            # non-alphanumeric tokens are ignored
+        return query, query_case, page
+
+    async def _cmd_services(self, ctx, args=None) -> None:
+        """List services with text search and pagination.
+
+        Usage:
+            `!grizzly services`                 page 1 of all services
+            `!grizzly services 21`              page 21 of all services
+            `!grizzly services E`               services starting with "e"
+            `!grizzly services wx`        services starting with "w"
+            `!grizzly services wx 3`      starting with "w" on page 3
+            `<number>`                          after a listing, jump to that page
+
+        The ``args`` are the tokens after the ``services`` subcommand. A trailing
+        integer is the page; a trailing letter is a first-letter filter
+        (any case); otherwise any other token is a free-text query. The listing
+        is shown one page at a time (default page 1) and the command message is
+        removed; a following bare number advances through the pages.
+        """
+        args = args or []
+        query, query_case, page = self._classify_tokens(args)
         if query:
             query = query.lower()
 
@@ -1244,30 +1265,32 @@ class GrizzlyBot:
                 for s in services if s.get("code")]
         if query:
             rows = [r for r in rows
-                    if query in r[0].lower() or query in r[1].lower()]
+                    if r[1].lower().startswith(query) or r[0].startswith(query)]
         if not rows:
-            await ctx.send("🔎 No services match that query.")
+            await ctx.send("🔎 No services match that filter.")
             return
 
         header = f"📋 Services ({len(rows)})"
         if query:
-            header = f"📋 Services — `{query}` ({len(rows)})"
+            header = f"📋 Services — {query_case} ({len(rows)})"
         await self._start_browse(ctx, header, rows, page)
 
     async def _cmd_countries(self, ctx, args=None) -> None:
+        """List countries with letter/first-code filtering and pagination.
+
+        Usage:
+            `!grizzly countries`              page 1 of all countries
+            `!grizzly countries 21`           page 21 of all countries
+            `!grizzly countries E`            countries whose code/name starts with "e"
+            `!grizzly countries e`            (case-insensitive; header shows "e")
+
+        A trailing integer is the page; a trailing letter (any case) filters to
+        entries whose country code or name starts with that letter; otherwise
+        the full set is listed. The listing is shown one page at a time
+        (default page 1).
+        """
         args = args or []
-        query = ""
-        page = 1
-        for tok in args:
-            if not tok.isdigit():
-                query = tok
-            else:
-                try:
-                    page = int(tok)
-                except ValueError:
-                    pass
-        if query:
-            query = query.lower()
+        query, query_case, page = self._classify_tokens(args)
 
         try:
             countries = await asyncio.to_thread(self.grizzly.get_countries)
@@ -1280,13 +1303,13 @@ class GrizzlyBot:
                 for code, info in countries.items() if info]
         if query:
             rows = [r for r in rows
-                    if query in r[0].lower() or query in r[1].lower()]
+                    if r[0].startswith(query) or r[1].lower().startswith(query)]
         if not rows:
-            await ctx.send("🔎 No countries match that query.")
+            await ctx.send("🔎 No countries match that filter.")
             return
         header = f"🌍 Countries ({len(rows)})"
         if query:
-            header = f"🌍 Countries — `{query}` ({len(rows)})"
+            header = f"🌍 Countries — {query_case} ({len(rows)})"
         await self._start_browse(ctx, header, rows, page)
 
     @staticmethod
