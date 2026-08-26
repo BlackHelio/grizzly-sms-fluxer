@@ -70,6 +70,34 @@ from fluxer import Bot, Intents
 
 LOG = logging.getLogger("grizzly-fluxer")
 
+# How long (seconds) to wait for a reaction on a confirm-before-buy message
+# before giving up (and continuing with the request).
+CONFIRMATION_TIMEOUT_SECONDS = 60.0
+
+
+def _flag_emoji(country_code: str) -> str:
+    """Turn a 2-letter country code into its flag emoji (🇺🇸).
+
+    Region indicators are Unicode code points 0x1F1E6 + (letter - 'A'),
+    so 'us' -> 🇺🇸. Returns an empty string if the code isn't two ASCII
+    letters, so a non-standard code never produces garbage.
+    """
+    code = (country_code or "").strip().upper()
+    if len(code) != 2:
+        return ""
+    if not (65 <= ord(code[0]) <= 90 and 65 <= ord(code[1]) <= 90):
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code)
+
+
+def _country_name(code: str, name: str) -> str:
+    """Render a country as "<flag> <name>" using the provided name, falling
+    back to a title-cased code when the name is empty."""
+    flag = _flag_emoji(code)
+    label = name.strip() if name else (code[0:2].title() if len(code) >= 2 else code)
+    return f"{flag} {label}".strip() if flag else label
+
+
 # Where the bot looks for its config: `config.json` sitting next to bot.py.
 # In Docker the repo is mounted so config.json lands in /app beside bot.py
 # (see docker-compose.yml). The path is editable.
@@ -110,6 +138,9 @@ DEFAULT_CONFIG = {
     "fluxer_media_base_url": "",
     "admin_account_ids": [],
     "authenticated_account_ids": [],
+    # When true, `!grizzly <service>` posts a confirmation message asking the
+    # user to react before a number is requested (no confirm = always buy).
+    "confirmation_required": False,
 }
 
 
@@ -180,6 +211,7 @@ class Config:
     fluxer_media_base_url: str = ""
     admin_account_ids: tuple[str, ...] = ()
     authenticated_account_ids: tuple[str, ...] = ()
+    confirmation_required: bool = False
 
     @classmethod
     def from_file(cls, path: str = CONFIG_PATH) -> "Config":
@@ -233,6 +265,7 @@ class Config:
                 authenticated_account_ids=tuple(
                     str(x).strip() for x in (merged["authenticated_account_ids"] or []) if x
                 ),
+                confirmation_required=bool(merged["confirmation_required"]),
             )
         except (ValueError, TypeError) as e:
             raise ValueError(f"invalid config file value: {e}") from e
@@ -613,6 +646,12 @@ class GrizzlyBot:
         # their own thread while the loop stops them from the main thread.
         self._active: dict[str, Acquisition] = {}
         self._active_lock = threading.Lock()
+        # Pending confirmations: message_id -> (asyncio.Event, result_holder).
+        # The command awaits the event; on_raw_reaction_add sets the result
+        # (✅ -> proceed, ❌ -> cancel) and fires the event. Guarded by its own
+        # lock, like _active, since reactions fire on the event loop.
+        self._pending: dict[int, tuple[asyncio.Event, list]] = {}
+        self._pending_lock = threading.Lock()
         self._register(config.command_name)
 
     # -- auth helpers ------------------------------------------------------
@@ -784,11 +823,29 @@ class GrizzlyBot:
         await ctx.send(
             f"🔄 Requesting number for `{service}`"
             + (f" (max {max_price})" if max_price else "")
-            + (f" → cheapest: country {target}" if cheapest and target != self.config.default_country else "")
+            + (f" → cheapest: {_country_name(target, cheapest[1])}" if cheapest and target != self.config.default_country else "")
             + f" — @{ctx.author.username}"
         )
 
-        acquisition = await acquire(self.grizzly, self.config, timeout=config.acquisition_timeout_seconds)
+        # Optional confirm-before-buy. When enabled, ask the user to confirm
+        # by reacting ✅ (proceed) or ❌ (cancel) before we actually request
+        # the number. When disabled, the request proceeds as before.
+        if self.config.confirmation_required:
+            proceed = await self._confirmation(
+                "👉 Confirm purchase: request a " + service +
+                " number for " + ctx.author.username +
+                (" (max " + max_price + ")") if max_price else "" +
+                " in " + _country_name(target, cheapest[1] if cheapest else "") +
+                " for up to " + f"{fallback_price:.2f}" +
+                ". ✅ = buy, ❌ = cancel."
+            )
+            if not proceed:
+                # Cancel the slot (never requested a number).
+                self._sem.release()
+                await ctx.send("❌ Request cancelled — no number was requested.")
+                return
+
+        acquisition = await acquire(self.grizzly, self.config, timeout=self.config.acquisition_timeout_seconds)
         # Always release the slot, then post back.
         self._sem.release()
         if acquisition.error is not None:
@@ -815,6 +872,49 @@ class GrizzlyBot:
         await self._post_number(monitor)
 
     # -- post-back helpers -------------------------------------------------
+    async def _confirmation(self, prompt: str) -> bool:
+        """Ask the user to confirm a number purchase by reacting.
+
+        Posts ``prompt`` to the configured channel, reacts it with ✅ and ❌,
+        then awaits the user's reaction. Returns True on ✅ (proceed) or on
+        timeout (we let the request continue so we never block the queue
+        forever); False on ❌ (cancel). The bot ignores its own reactions;
+        the pending event is set/fired/cleared by ``on_raw_reaction_add``.
+        """
+        try:
+            channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
+            msg = await channel.send(content=prompt)
+        except Exception as e:  # noqa: BLE001 — never crash the loop
+            LOG.warning("confirmation post failed: %s", e)
+            return True  # fail open: don't block the queue
+
+        # Add the two reaction choices.
+        try:
+            await self.bot.add_reaction(msg.channel_id, msg.id, "✅")
+            await self.bot.add_reaction(msg.channel_id, msg.id, "❌")
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("add confirmation reactions failed: %s", e)
+
+        # Wait for the user's reaction, bounded by a timeout. asyncio.Event is
+        # used (not threading.Event) so awaiting it never blocks the loop —
+        # the reaction handler that sets it runs on the same loop.
+        ev = asyncio.Event()
+        result = [True]
+        with self._pending_lock:
+            self._pending[msg.id] = (ev, result)
+        try:
+            fired = await asyncio.wait_for(ev.wait(), timeout=CONFIRMATION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            fired = False
+        finally:
+            with self._pending_lock:
+                self._pending.pop(msg.id, None)
+
+        if not fired:
+            LOG.info("confirmation %s: timed out — continuing", msg.id)
+            return True
+        return result[0]
+
     async def _post_number(self, acquisition) -> None:
         if acquisition.cancelled:
             await self._safe_post(
