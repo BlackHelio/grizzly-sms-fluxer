@@ -355,6 +355,17 @@ class GrizzlyClient:
         return res.get("json", {})
 
     def cheapest_country(self, service: str, max_price: str = "") -> tuple[str, str, float] | None:
+        """Cheapest country serving ``service`` within the optional ceiling.
+
+        ``getPrices`` returns a **nested** mapping of
+        ``{country: {service: {"cost": <price>, "count": <qty>}}}`` — not the
+        flat ``service_country -> price`` map the bot once assumed. The old
+        filter (``key.startswith(service + "_")``) matched neither the country
+        key nor the nested shape, so it skipped every entry, always returned
+        ``None``, and left the price cap (999) as the fallback — which is what
+        made the balance gate reject no-cap requests and sent
+        ``getNumber`` with an empty country.
+        """
         prices = self.get_prices(service=service)
         if not prices:
             # getPrices can return nothing useful; fall back to the default
@@ -363,12 +374,19 @@ class GrizzlyClient:
             return None
 
         best: tuple[str, float] | None = None
-        for key, value in prices.items():
-            if not key.startswith(service + "_"):
+        for country_code, services in prices.items():
+            if not isinstance(services, dict):
                 continue
-            country_code = key[len(service) + 1:]
+            entry = services.get(service)
+            if entry is None:
+                continue
+            # ``cost`` is the numeric price; tolerate either a bare value or
+            # the documented {"cost": ..., "count": ...} dict.
+            cost_raw = entry.get("cost") if isinstance(entry, dict) else entry
+            if cost_raw is None:
+                continue
             try:
-                price = float(value)
+                price = float(cost_raw)
             except (TypeError, ValueError):
                 continue
             if max_price and price > float(max_price):
