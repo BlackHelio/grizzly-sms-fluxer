@@ -103,11 +103,6 @@ def _country_name(code: str, name: str) -> str:
 # (see docker-compose.yml). The path is editable.
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
-# Rows per page when listing services/countries. Kept modest so a full listing
-# lands in a handful of messages instead of the ~50-page flood the old
-# ~1990-char-per-page grid produced.
-PAGE_SIZE = 60
-
 # Built-in defaults. Any key omitted from the config file falls back to this,
 # so a minimal config file only needs the three required values.
 DEFAULT_CONFIG = {
@@ -506,6 +501,21 @@ class Acquisition:
     cancelled: bool = False
 
 
+@dataclass
+class _Browse:
+    """Live browse session for one channel's services/countries listing.
+
+    ``last_msg`` is the page currently shown in the channel (so it can be
+    deleted before the next one); ``command_msg`` is the original command,
+    deleted once its page is shown so it doesn't linger.
+    """
+    header: str
+    total: int
+    bodies: list[str]
+    command_msg: object = None
+    last_msg: object = None
+
+
 async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
     """Poll Grizzly until a number is acquired or the outer timeout cancels us.
 
@@ -652,6 +662,9 @@ class GrizzlyBot:
         # lock, like _active, since reactions fire on the event loop.
         self._pending: dict[int, tuple[asyncio.Event, list]] = {}
         self._pending_lock = threading.Lock()
+        # Browse sessions: channel_id -> _Browse. Only one active listing per
+        # channel; a bare number in the channel advances it.
+        self._browse: dict[str, _Browse] = {}
         self._register(config.command_name)
 
     # -- auth helpers ------------------------------------------------------
@@ -733,6 +746,28 @@ class GrizzlyBot:
             max_price = tokens[2] if len(tokens) > 2 else ""
             await self._start_acquisition(ctx, service, max_price)
 
+        # Bare-number page turning: once a `!grizzly services`/`countries`
+        # listing is browsing a channel, a bare number message advances it
+        # (deleting the old page + the number message). Registered as a
+        # first-class event so it survives even when the command dispatcher
+        # above has already handled (or ignored) the message.
+        @self.bot.event
+        async def on_message(message) -> None:
+            content = (getattr(message, "content", "") or "").strip()
+            if not content.isdigit():
+                return
+            # Ignore messages we didn't originate.
+            try:
+                if getattr(message.author, "bot", False):
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            try:
+                number = int(content)
+            except ValueError:
+                return
+            await self._handle_page_turn(message, number)
+
     # -- static help -------------------------------------------------------
     @staticmethod
     def help_text() -> str:
@@ -747,6 +782,7 @@ class GrizzlyBot:
             "- `!grizzly balance` - show account balance\n"
             "- `!grizzly services [query] [page]` - list services (search + paginate)\n"
             "- `!grizzly countries [query] [page]` - list countries (search + paginate)\n"
+            "  (saves the command; type a page number to jump pages)\n"
             "- `!grizzly prices [<service> [<country>]]` - show prices by country\n"
             "- `!grizzly topup` - show a USDT (Tron) top-up address\n"
             "- `!grizzly auth add <id>` / `remove <id>` / `list` - (admin) manage access\n"
@@ -971,6 +1007,28 @@ class GrizzlyBot:
         except Exception as e:  # noqa: BLE001 — never crash the thread on a post
             LOG.warning("post to channel failed: %s", e)
 
+    async def _safe_delete(self, message) -> None:
+        """Delete a message, recovering from a closed bot connection.
+
+        ``message`` may be a Message or a command ctx (both expose channel_id /
+        id and a ``delete`` method). Logs and swallows failures so a stale
+        reference never crashes the event loop.
+        """
+        try:
+            await message.delete()
+        except Exception:  # noqa: BLE001 — never crash the loop on a delete
+            LOG.warning("delete failed")
+
+    async def _get_channel(self, channel_id) -> object:
+        """Fetch (and cache) the channel object for the current listing."""
+        if channel_id == str(self.config.fluxer_channel_id):
+            return await self.bot.fetch_channel(self.config.fluxer_channel_id)
+        try:
+            return await self.bot.fetch_channel(channel_id)
+        except Exception:  # noqa: BLE001
+            LOG.warning("channel fetch failed for %s", channel_id)
+            raise
+
     # -- stop --------------------------------------------------------------
     async def _cmd_stop(self, ctx) -> None:
         # Snapshot the active numbers under the lock so we can cancel each one
@@ -1026,22 +1084,20 @@ class GrizzlyBot:
         """List services with text search and pagination.
 
         Usage:
-            `!grizzly services`                 all services, page 1
+            `!grizzly services`                 page 1 of services
             `!grizzly services whatsapp`        match "whatsapp" across code+name
             `!grizzly services wx 3`            match on page 3 of the results
+            `<number>`                          after a listing, jump to that page
 
         The ``args`` are the tokens after the ``services`` subcommand. The first
-        bare token (after a numeric page number) is the search query; a trailing
-        integer is treated as the page. This avoids dumping dozens of ~2000-char
-        pages that previously flooded the channel.
+        non-numeric token is the search query; a trailing integer is the page.
+        The listing is shown one page at a time (default page 1) and the command
+        message is removed; a following bare number advances through the pages.
         """
         args = args or []
         query = ""
         page = 1
-        # First pass: pull out a trailing integer (page) and the first bare token
-        # (query) so "!grizzly services wx 3" means query=wx page=3.
-        positional = [a for a in args]
-        for tok in positional:
+        for tok in args:
             if not tok.isdigit():
                 query = tok
             else:
@@ -1063,7 +1119,6 @@ class GrizzlyBot:
         if query:
             rows = [r for r in rows
                     if query in r[0].lower() or query in r[1].lower()]
-
         if not rows:
             await ctx.send("🔎 No services match that query.")
             return
@@ -1071,7 +1126,7 @@ class GrizzlyBot:
         header = f"📋 Services ({len(rows)})"
         if query:
             header = f"📋 Services — `{query}` ({len(rows)})"
-        await self._page_grid(ctx, header, rows, page_size=PAGE_SIZE)
+        await self._start_browse(ctx, header, rows, page)
 
     async def _cmd_countries(self, ctx, args=None) -> None:
         args = args or []
@@ -1106,50 +1161,86 @@ class GrizzlyBot:
         header = f"🌍 Countries ({len(rows)})"
         if query:
             header = f"🌍 Countries — `{query}` ({len(rows)})"
-        await self._page_grid(ctx, header, rows, page_size=PAGE_SIZE, page=page)
+        await self._start_browse(ctx, header, rows, page)
 
     @staticmethod
-    async def _page_grid(ctx, header, rows, page_size=PAGE_SIZE,
-                         page: int = 1) -> None:
-        """Format ``rows`` (code, name) into Discord-sized pages.
+    def _format_bodies(header, rows) -> list[str]:
+        """Split ``(code, name)`` rows into Discord-sized page strings.
 
-        Unlike the old behaviour (which packed ~1990 chars per page and could
-        spill ~50 rows), each page now holds ``page_size`` rows by default, so a
-        typical listing lands in a handful of pages. Pass ``page`` to jump to a
-        specific page. Each page is byte-accurate under the 2000-char Discord
-        limit: rows are accumulated one at a time and the page flushed the
-        instant the next row would overflow, so every entry still appears.
+        Each page stays under the ~1990-char limit: rows are appended one at a
+        time and a page is flushed the instant the next row would overflow, so
+        every entry still appears.
         """
         if not rows:
-            await ctx.send(f"{header} (none)")
-            return
+            return [f"{header} (none)"]
         width = max(len(code) for code, _ in rows)
-        # Step 1: split rows into bodies, keeping each full page under 1990.
-        bodies: list[list[str]] = []
-        body: list[str] = []
+        bodies: list[str] = []
+        current: list[str] = []
         body_len = 0
         for code, name in rows:
             line = f"  {code:<{width}} {name}"
-            # adding this line to the current page costs line_len + "\n" + separator
-            add_cost = len(line) + 1 + (len(header) + 2 if body else len(header))
-            if body and body_len + add_cost > 1990:
-                bodies.append(body)
-                body = []
+            add_cost = len(line) + 1 + (len(header) + 2 if current else len(header))
+            if current and body_len + add_cost > 1990:
+                bodies.append("\n".join(current))
+                current = []
                 body_len = 0
-            body.append(line)
+            current.append(line)
             body_len += add_cost
-        if body:
-            bodies.append(body)
+        if current:
+            bodies.append("\n".join(current))
+        return bodies
 
-        # Step 2: stamp the page index/total, then send each page.
+    async def _start_browse(self, command_msg, header, rows, page: int) -> None:
+        """Show one page of a listing and enable bare-number page turning.
+
+        Posts the requested page to the channel and registers a browse session
+        for that channel; the originating command message is deleted so the
+        channel stays clean. Page 1 is shown by default (this fixes the old
+        behaviour of dumping every page at once).
+        """
+        bodies = self._format_bodies(header, rows)
         total = len(bodies)
-        if page > 1 and page <= total:
-            bodies = bodies[page - 1:page]
-            total = 1
-        elif page > total:
-            await ctx.send(f"📄 Only {total} page(s). Showing page 1.")
-        for i, body in enumerate(bodies, 1):
-            await ctx.send(f"{header} — page {i}/{total}\n" + "\n".join(body))
+        if total == 0:
+            await command_msg.send(f"{header} (none)")
+            return
+        # Clamp an out-of-range page to the nearest valid one rather than
+        # erroring; bare numbers below are validated in _handle_page_turn.
+        page = min(max(page, 1), total)
+        channel = await self._get_channel(command_msg.channel_id)
+        page_msg = await channel.send(
+            f"{header} — page {page}/{total}\n{bodies[page - 1]}"
+        )
+        self._browse[str(command_msg.channel_id)] = _Browse(
+            header=header, total=total, bodies=bodies,
+            command_msg=command_msg, last_msg=page_msg,
+        )
+        await self._safe_delete(command_msg)
+
+    async def _handle_page_turn(self, message, number: int) -> None:
+        """Advance the active browse session for a bare-number message.
+
+        Deletes the previously shown page (if any) and the number message, then
+        posts the requested page. No-op if this channel isn't browsing.
+        """
+        channel_id = str(message.channel_id)
+        session = self._browse.get(channel_id)
+        if not session:
+            return
+        if number < 1 or number > session.total:
+            err = await (await self._get_channel(channel_id)).send(
+                f"📄 Only {session.total} page(s) available."
+            )
+            await self._safe_delete(err)
+            await self._safe_delete(message)
+            return
+        if session.last_msg is not None:
+            await self._safe_delete(session.last_msg)
+        channel = await self._get_channel(channel_id)
+        page_msg = await channel.send(
+            f"{session.header} — page {number}/{session.total}\n{session.bodies[number - 1]}"
+        )
+        session.last_msg = page_msg
+        await self._safe_delete(message)
 
     async def _cmd_prices(self, ctx, args) -> None:
         service = args[0] if len(args) > 0 else ""
