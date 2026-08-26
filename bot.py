@@ -315,9 +315,14 @@ class GrizzlyClient:
         res = self._get("getServicesList")
         return res.get("json", {}).get("services", [])
 
-    def get_countries(self) -> list[dict]:
+    def get_countries(self) -> dict:
+        """Return the raw getCountries dict: {<code>: {id, eng}, ...}.
+
+        ``getCountries`` is one of the few endpoints that returns a mapping
+        keyed by country code rather than a JSON array.
+        """
         res = self._get("getCountries")
-        return res.get("json", {}).get("countries", [])
+        return res.get("json", {})
 
     # -- getPrices (by country) --------------------------------------------
     def get_prices(self, service: str = "", country: str = "") -> dict:
@@ -652,8 +657,11 @@ class GrizzlyBot:
         except requests.RequestException as e:
             await ctx.send(f"❌ countries request failed: {e}")
             return
-        codes = ", ".join(str(c.get("id")) for c in countries[:50])
-        await ctx.send(f"🌍 Countries ({len(countries)}): `{codes}`")
+        # getCountries returns a dict keyed by country code, e.g.
+        # {"18":{"id":18,"eng":"Cameroon"}, ...} — not a JSON array.
+        names = ", ".join(f"{code} ({info.get('eng', info.get('name'))})"
+                          for code, info in list(countries.items())[:50])
+        await ctx.send(f"🌍 Countries ({len(countries)}): `{names}`")
 
     async def _cmd_prices(self, ctx, args) -> None:
         service = args[0] if len(args) > 0 else ""
