@@ -827,6 +827,11 @@ class GrizzlyBot:
         # request is underway.
         self._tracked_messages: set[object] = set()
         self._tracked_lock = threading.Lock()
+        # Live watch messages (posted raw so they survive the TTL and can be
+        # edited in place while their request is running). Once a request
+        # finishes they move to `_tracked_messages` so a later command can purge
+        # them; otherwise an untracked raw message would linger in the channel.
+        self._live_watches: set[object] = set()
         self._register(config.command_name)
 
     # -- message expiry ----------------------------------------------------
@@ -1243,6 +1248,11 @@ class GrizzlyBot:
             watch_msg = await raw_channel_send(
                 channel, content=watch.text(start_time)
             )
+            # Live and being edited in place: not eligible for deletion yet.
+            # Record it so we can move it to `_tracked_messages` (or delete it)
+            # once the request finishes.
+            with self._tracked_lock:
+                self._live_watches.add(watch_msg)
         except Exception as e:  # noqa: BLE001
             LOG.warning("watch message post failed: %s", e)
 
@@ -1307,6 +1317,13 @@ class GrizzlyBot:
             # Release once: `stop` holds the slot for the number's lifetime,
             # so it must stay held until the monitor returns.
             self._sem.release()
+            # The watch message is no longer being edited; drop it from the
+            # live set and hand it to `_tracked_messages` so the next command's
+            # purge deletes the completed result.
+            with self._tracked_lock:
+                self._live_watches.discard(watch_msg)
+                if watch_msg is not None:
+                    self._tracked_messages.add(watch_msg)
             if not watch_task.done():
                 watch_task.cancel()
             try:
