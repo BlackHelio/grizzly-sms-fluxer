@@ -67,11 +67,11 @@ becomes free (request done or cancelled) a new one may start immediately.
 Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy.
 
 || Command | Description |
-| --- | --- |
-| `!grizzly wx` | Request a number for service `wx` (Apple) |
-| `!grizzly wx 62` | …for country code 62 |
-| `!grizzly wx 62 2.0` | …with a price cap of 2.0 (skips anything pricier) |
-| `!g` | alias for `!grizzly` (same subcommands) |
+|| --- | --- |
+|| `!grizzly wx` | Request a number for service `wx` — cheapest country within your cap |
+|| `!grizzly wx 2.0` | …with a price cap of 2.0 (skips anything pricier) |
+|| `!grizzly wx 2.0 3` | …with a cap of 2.0 on page 3 of the services listing (free-form, page if the last token is a number) |
+|| `!g` | alias for `!grizzly` (same subcommands) |
 || `!grizzly status 583924716` | (admin) Fetch activation status (`STATUS_OK:<code>`) |
 || `!grizzly status2 583924716` | (admin) Fetch full SMS + code (JSON v2) |
 || `!grizzly setstatus 583924716 3` | (admin) Set activation status: `-1`/`8` cancel, `1` ready, `3` wait-code, `6` complete |
