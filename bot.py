@@ -592,18 +592,28 @@ async def _sms_monitor(grizzly: GrizzlyClient, config: Config,
             detail = await asyncio.to_thread(grizzly.get_status_v2, activation_id)
             last_detail = detail.get("json", detail)
             polls += 1
-            code = last_detail.get("code")
-            sms = last_detail.get("sms")
+            # getStatusV2 nests the payload under ``sms``::
+            #     {"sms": {"dateTime": ..., "code": "...", "text": "..."}}
+            # Older / v1-style responses put ``code``, ``sms`` and a
+            # ``verification`` status label at the top level, so fall back to
+            # those when the nested ``sms`` object is absent.
+            sms_obj = last_detail.get("sms")
+            if isinstance(sms_obj, dict):
+                code = sms_obj.get("code")
+                sms_text = sms_obj.get("text", "")
+            else:
+                code = last_detail.get("code")
+                sms_text = last_detail.get("sms", "")
             verification = last_detail.get("verification")
             if code:
                 return Acquisition(activation_id, phone_number, service=service,
-                                   country=country, code=str(code), sms=sms,
+                                   country=country, code=str(code), sms=sms_text,
                                    poll_count=polls)
             # STATUS_WAIT_CODE / STATUS_OK-without-code: keep waiting.
             if verification and str(verification).upper().startswith("STATUS_OK"):
                 # v2 sometimes codes the number under a non-`code` field.
                 fallback = last_detail.get("sms")
-                if fallback:
+                if isinstance(fallback, str) and fallback:
                     return Acquisition(activation_id, phone_number, service=service,
                                        country=country, code=str(fallback), sms=fallback,
                                        poll_count=polls)
@@ -1208,18 +1218,22 @@ class GrizzlyBot:
             self._active.pop(activation_id, None)
 
         self._stop_requested = True
+
+        if not report:
+            await ctx.send("✅ No active number requests to stop.")
+        else:
+            report.append(f"Total cancelled: `{len(report)} number(s)`, "
+                         f"`{cancelled_cost:.2f}` spent")
+            await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
+
+        # Stop the loop only *after* the confirmation reply has been awaited.
+        # (The reply must go out first: once the loop is stopped there is no
+        # chance for a pending await to resume, so the reply would never be
+        # delivered.)
         try:
             asyncio.get_running_loop().stop()
         except RuntimeError:
             pass
-
-        if not report:
-            await ctx.send("✅ No active number requests to stop.")
-            return
-
-        report.append(f"Total cancelled: `{len(report)} number(s)`, "
-                     f"`{cancelled_cost:.2f}` spent")
-        await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
 
     # -- auxiliary commands ------------------------------------------------
     async def _cmd_balance(self, ctx) -> None:
