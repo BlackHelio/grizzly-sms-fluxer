@@ -24,7 +24,9 @@ API workflow
 2. Register ``!grizzly`` style commands on a text channel.
 3. ``!grizzly <service> [<country>] [<max_price>]`` requests a number for the
    **cheapest** country that serves the service and polls ``getNumber`` until
-   Grizzly returns a real phone number.
+   Grizzly returns a real phone number. ``<country>`` (a Grizzly numeric
+   country code) pins the country instead of picking the cheapest, and
+   ``<max_price>`` caps what you pay.
 4. Each active number is handled by its own background monitor thread: it
    polls ``getStatusV2`` for a code/SMS, relays whatever Grizzly returns to the
    channel, and **auto-cancels** the number if nothing arrives within
@@ -97,6 +99,45 @@ def _country_name(code: str, name: str) -> str:
     flag = _flag_emoji(code)
     label = name.strip() if name else (code[0:2].title() if len(code) >= 2 else code)
     return f"{flag} {label}".strip() if flag else label
+
+
+def _coerce_price(value: str) -> Optional[float]:
+    """Parse a price string into a float, returning ``None`` when it isn't one.
+
+    Accepts bare floats (``"2.0"``) and comma-decimal strings (``"2,0"``),
+    so a user typing their locale's decimal separator still works. Anything
+    that isn't a number (a country code, a service name, garbage) returns
+    ``None`` so the caller can decide how to treat it.
+    """
+    text = (value or "").strip().replace(",", ".")
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _classify_request(tokens: list[str]) -> tuple[str, Optional[str], Optional[str]]:
+    """Split ``!grizzly <args>`` tokens into ``(service, pin_country, max_price)``.
+
+    ``tokens[1]`` is the service name. Following tokens are read left to right:
+    a bare integer is treated as a Grizzly numeric country code
+    (``pin_country``), and a decimal number (``.`` or ``,``) as the optional
+    price cap (``max_price``). Reading country before price matches the
+    ``service country price`` argument order. The price is returned as the
+    original token string so callers can both ``float()`` it and echo it back
+    to the user.
+    """
+    service = tokens[1]
+    pin_country: Optional[str] = None
+    max_price: Optional[str] = None
+    for tok in tokens[2:]:
+        if tok.lstrip("-").isdigit():
+            pin_country = tok
+        elif _coerce_price(tok) is not None:
+            max_price = tok
+    return service, pin_country, max_price
 
 
 # Config location: `config.json` sitting next to bot.py. In Docker the repo is
@@ -392,7 +433,8 @@ class GrizzlyClient:
         res = self._get("getPrices", params)
         return res.get("json", {})
 
-    def cheapest_country(self, service: str, max_price: str = "") -> tuple[str, str, float] | None:
+    def cheapest_country(self, service: str, max_price: str = "",
+                         pin_country: str = "") -> tuple[str, str, float] | None:
         """Cheapest country serving ``service`` within the optional ceiling.
 
         ``getPrices`` returns a **nested** mapping of
@@ -401,6 +443,9 @@ class GrizzlyClient:
         filter (``key.startswith(service + "_")``) matched neither the country
         key nor the nested shape, so it skipped every entry, always returned
         ``None``, and left the price cap (999) as the fallback.
+
+        When ``pin_country`` is given (a Grizzly numeric country code) only
+        that country is considered, ignoring the cheapest-selection logic.
         """
         prices = self.get_prices(service=service)
         if not prices:
@@ -412,6 +457,8 @@ class GrizzlyClient:
         best: tuple[str, float] | None = None
         for country_code, services in prices.items():
             if not isinstance(services, dict):
+                continue
+            if pin_country and country_code != pin_country:
                 continue
             entry = services.get(service)
             if entry is None:
@@ -932,10 +979,9 @@ class GrizzlyBot:
             if sub == "admin":
                 await self._cmd_admin(ctx, tokens[2:])
                 return
-            # !grizzly <service> [<max_price>]
-            service = tokens[1]
-            max_price = tokens[2] if len(tokens) > 2 else ""
-            await self._start_acquisition(ctx, service, max_price)
+            # !grizzly <service> [<country>] [<max_price>]
+            service, pin_country, max_price = _classify_request(tokens)
+            await self._start_acquisition(ctx, service, max_price, pin_country)
 
         # `!g` is a short alias for `!grizzly`. It points at the exact same
         # handler above (the `g...` getServicesList/statusV2 lookups elsewhere
@@ -1008,6 +1054,7 @@ class GrizzlyBot:
             "**Grizzly SMS Commands**\n"
             "- `!grizzly <service>` - request a number (cheapest country)\n"
             "- `!grizzly <service> <max_price>` - cap the price (e.g. `2.0`)\n"
+            "- `!grizzly <service> <country> [<max_price>]` - pin a country code (Grizzly numeric code) and optionally cap the price, e.g. `18 2.0`\n"
             "- `!grizzly status2 <activation_id>` - fetch full SMS + code (JSON v2)\n"
             "- `!grizzly status <activation_id>` - fetch activation status\n"
             "- `!grizzly setstatus <id> <status>` - -1 cancel, 1 ready, 3 wait-code,\n"
@@ -1023,12 +1070,12 @@ class GrizzlyBot:
             "- `!grizzly stop` - cancel active number requests\n"
             "- `!g` - alias for `!grizzly`\n"
             ""
-            "Example: `!grizzly wx 2.0`\n"
+            "Example: `!grizzly wx 2.0` or `!grizzly wx 18 2.0` (country 18)\n"
         )
 
     # -- acquisition -------------------------------------------------------
     async def _start_acquisition(self, ctx, service: str,
-                                 max_price: str) -> None:
+                                 max_price: str, pin_country: str = "") -> None:
         cap = float(max_price or self.config.max_price_default)
 
         # Access gate.
@@ -1060,9 +1107,12 @@ class GrizzlyBot:
             await ctx.send("⏹️ Bot is stopping — request not started.")
             return
 
-        # Cheapest-country selection: pick the cheapest country within the
-        # price cap, falling back to the default country if prices are
-        # unavailable or nothing is in range.
+        # Country selection. When the user pinned a country code we must serve
+        # it within the cap or bail — no silent fall-back to the default
+        # country (that would send a request the user didn't ask for and waste
+        # a slot on a number they never wanted). Otherwise pick the cheapest
+        # country within the cap, falling back to the default country if prices
+        # are unavailable or nothing is in range.
         #
         # `request_price` is the maxPrice actually sent to Grizzly; `gate_price`
         # is the balance threshold. Kept separate: when no price is known we
@@ -1074,25 +1124,51 @@ class GrizzlyBot:
         target = self.config.default_country
         request_price = cap
         gate_price = cap if max_price else 0.0
-        try:
-            cheapest = await asyncio.to_thread(
-                self.grizzly.cheapest_country, service, "" if not max_price else str(cap)
-            )
-        except requests.RequestException as e:
-            self._sem.release()
-            await ctx.send(f"❌ price lookup failed: {e}")
-            return
-        if cheapest:
+        cheapest = None
+        if pin_country:
+            try:
+                cheapest = await asyncio.to_thread(
+                    self.grizzly.cheapest_country, service,
+                    "" if not max_price else str(cap), pin_country
+                )
+            except requests.RequestException as e:
+                self._sem.release()
+                await ctx.send(f"❌ price lookup failed: {e}")
+                return
+            if not cheapest:
+                self._sem.release()
+                await ctx.send(
+                    f"❌ {service} isn't available in country {pin_country} "
+                    f"for under {cap:.2f}. Try a different service or cap."
+                )
+                return
             target, _name, price = cheapest
-            # Cap is the max the user will pay; the country's list price is the
-            # min we must allow. maxPrice = min(cap, price) keeps the request
-            # inside the user's budget while allowing the chosen country.
             request_price = min(cap, price)
-            # The user is never charged more than this country's list price,
-            # so that becomes the balance threshold.
             gate_price = request_price
-            LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
+            LOG.info("pinned %s: country=%s price=%.2f (cap %.2f)",
                      service, target, price, gate_price)
+        else:
+            try:
+                cheapest = await asyncio.to_thread(
+                    self.grizzly.cheapest_country, service,
+                    "" if not max_price else str(cap)
+                )
+            except requests.RequestException as e:
+                self._sem.release()
+                await ctx.send(f"❌ price lookup failed: {e}")
+                return
+            if cheapest:
+                target, _name, price = cheapest
+                # Cap is the max the user will pay; the country's list price is
+                # the min we must allow. maxPrice = min(cap, price) keeps the
+                # request inside the user's budget while allowing the chosen
+                # country.
+                request_price = min(cap, price)
+                # The user is never charged more than this country's list price,
+                # so that becomes the balance threshold.
+                gate_price = request_price
+                LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
+                         service, target, price, gate_price)
 
         self.grizzly.set_target(service, target, str(request_price))
 
@@ -1117,7 +1193,7 @@ class GrizzlyBot:
         await ctx.send(
             f"🔄 Requesting number for `{service}`"
             + (f" (max {max_price})" if max_price else "")
-            + (f" → cheapest: {_country_name(target, cheapest[1])}" if cheapest and target != self.config.default_country else "")
+            + (f" → {_country_name(target, cheapest[1])}" if cheapest else "")
             + f" — @{ctx.author.username}"
         )
 
