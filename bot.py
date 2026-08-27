@@ -1509,13 +1509,19 @@ class GrizzlyBot:
                          f"`{cancelled_cost:.2f}` spent")
             await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
 
-        # Stop the loop only *after* the confirmation reply is awaited: the
-        # reply must go out first, since once the loop is stopped a pending
-        # await can't resume and the reply would never be delivered.
+        # Stop the loop by closing the gateway gracefully: the fluxer
+        # connection loop is `while not self._is_closed:`, so merely setting
+        # the stop *flag* isn't enough -- the loop keeps running and retrying.
+        # `loop.stop()` leaves that retry loop parked inside a pending `connect()`
+        # await, so the process never actually exits (and every subsequent
+        # number request is silently blocked by `_stop_requested`). Closing the
+        # gateway flips `_is_closed`, so the connection loop exits and the
+        # process shuts down. The reply above must be awaited first: once the
+        # loop is closed a pending await can't resume and it would never deliver.
         try:
-            asyncio.get_running_loop().stop()
-        except RuntimeError:
-            pass
+            await self.bot.close()
+        except Exception:  # noqa: BLE001 — best effort; nothing to deliver after
+            LOG.warning("close failed")
 
     # -- auxiliary commands ------------------------------------------------
     async def _cmd_balance(self, ctx) -> None:
