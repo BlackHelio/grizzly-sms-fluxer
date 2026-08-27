@@ -45,11 +45,10 @@ Thread pool
 Acquisition is a blocking HTTP loop. Rather than block the event loop, each
 ``acquire()`` runs the loop on an :class:`asyncio.to_thread` worker, and the
 bot caps the number of concurrent acquisitions at ``THREADS`` using an
-:class:`asyncio.Semaphore`. This is how the bot "runs multiple threads depending
-on how many phone numbers you currently have active" -- every
-``!grizzly <service>`` call takes a slot; idle slots are free, so you can
-concurrently fetch as many numbers as your thread limit allows. When a slot
-becomes free (request done or cancelled) a new one may start immediately.
+:class:`asyncio.Semaphore`. Each ``!grizzly <service>`` call takes a slot; idle
+slots are free, so you can concurrently fetch as many numbers as your thread
+limit allows. When a slot becomes free (request done or cancelled) a new one may
+start immediately.
 """
 
 from __future__ import annotations
@@ -70,12 +69,10 @@ from fluxer import Bot, Intents
 
 LOG = logging.getLogger("grizzly-fluxer")
 
-# How long (seconds) to wait for a reaction on a confirm-before-buy message
-# before giving up (and continuing with the request).
+# Seconds to wait for a reaction on a confirm-before-buy message before giving up.
 CONFIRMATION_TIMEOUT_SECONDS = 60.0
 
-# How often (seconds) the live "requesting a number" message is refreshed
-# while waiting for a number and then for the code.
+# Seconds between edits of the live "requesting a number" watch message.
 WATCH_EDIT_INTERVAL = 5
 
 
@@ -83,8 +80,8 @@ def _flag_emoji(country_code: str) -> str:
     """Turn a 2-letter country code into its flag emoji (🇺🇸).
 
     Region indicators are Unicode code points 0x1F1E6 + (letter - 'A'),
-    so 'us' -> 🇺🇸. Returns an empty string if the code isn't two ASCII
-    letters, so a non-standard code never produces garbage.
+    so 'us' -> 🇺🇸. Returns empty for anything that isn't two ASCII letters,
+    so a non-standard code never produces garbage.
     """
     code = (country_code or "").strip().upper()
     if len(code) != 2:
@@ -102,13 +99,12 @@ def _country_name(code: str, name: str) -> str:
     return f"{flag} {label}".strip() if flag else label
 
 
-# Where the bot looks for its config: `config.json` sitting next to bot.py.
-# In Docker the repo is mounted so config.json lands in /app beside bot.py
-# (see docker-compose.yml). The path is editable.
+# Config location: `config.json` sitting next to bot.py. In Docker the repo is
+# mounted so config.json lands in /app beside bot.py (see docker-compose.yml).
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
 # Built-in defaults. Any key omitted from the config file falls back to this,
-# so a minimal config file only needs the three required values.
+# so a minimal config only needs the three required values.
 DEFAULT_CONFIG = {
     "grizzly_api_key": "",
     "fluxer_token": "",
@@ -124,15 +120,14 @@ DEFAULT_CONFIG = {
     "request_timeout_seconds": 10.0,
     "max_request_interval": 5.0,
     "log_level": "INFO",
-    # Max seconds to wait for a code before auto-cancelling an activation.
     "sms_timeout_seconds": 300,
-    # Fluxer self-hosting (Fluxcord-style). Empty = use the public Fluxer
-    # network. `fluxer_api_base_url` is resolved through
-    # `.well-known/fluxer` to find the `api`/`media`/`webapp` endpoints; leave
-    # `fluxer_media_base_url` empty to inherit the resolved `media` endpoint.
+    # Fluxer self-hosting (Fluxcord-style). Empty = the public Fluxer network.
+    # `fluxer_api_base_url` is resolved through `.well-known/fluxer` to find the
+    # `api`/`media`/`webapp` endpoints; leave `fluxer_media_base_url` empty to
+    # inherit the resolved `media` endpoint.
     # `admin_account_ids` is a JSON list of Fluxer user ids granted admin
     # commands (`!grizzly admin ...` / `!grizzly auth ...`). `authenticated_account_ids`
-    # is a JSON list of Fluxer user ids allowed to use the bot; empty = everyone.
+    # is a JSON list of ids allowed to use the bot; empty = everyone.
     "fluxer_api_base_url": "",
     "fluxer_media_base_url": "",
     "admin_account_ids": [],
@@ -140,8 +135,7 @@ DEFAULT_CONFIG = {
     # When true, `!grizzly <service>` posts a confirmation message asking the
     # user to react before a number is requested (no confirm = always buy).
     "confirmation_required": False,
-    # Seconds after a bot-posted message is sent before it is deleted to keep
-    # the channel tidy. Set to 0 to disable automatic deletion.
+    # Seconds after a bot-posted message is sent before it is deleted. 0 disables.
     "message_ttl_seconds": 30,
 }
 
@@ -155,11 +149,10 @@ def _normalize_api_base(base: str) -> str:
 def _resolve_fluxer_endpoints(bootstrap: str) -> dict:
     """Discover Fluxer endpoints via ``.well-known/fluxer``.
 
-    Fluxcord (https://github.com/Fluxcord-Bot/core) uses the same pattern: a
-    ``FluxerAPIBaseURL`` plus a ``.well-known/fluxer`` fetch that returns the
-    ``api`` / ``media`` (CDN) / ``webapp`` endpoints. This lets a deployment
-    point at a self-hosted Fluxer without hard-coding every URL, and mirrors
-    the public defaults when discovery fails.
+    Fluxcord uses the same pattern: a base URL plus a
+    ``.well-known/fluxer`` fetch returning the ``api`` / ``media`` (CDN) /
+    ``webapp`` endpoints, so a deployment can point at a self-hosted Fluxer
+    without hard-coding every URL and still mirror the public defaults.
     """
     bootstrap = bootstrap or "https://api.fluxer.app"
     defaults = {
@@ -289,10 +282,10 @@ class Config:
 class GrizzlyClient:
     """Client for the Grizzly SMS activation API.
 
-    The endpoint is ``handler_api.php`` (GET). Every action takes ``api_key``
-    and the action-specific params. Responses are either ``KEY:VALUE`` text
-    (``getNumber``/``getStatus``/``getStatusV2``/``getBalance``/``setStatus``) or
-    JSON (``getPrices``/``getServicesList``/``getCountries``).
+    Endpoint is ``handler_api.php`` (GET); every action takes ``api_key`` plus
+    action-specific params. Responses are ``KEY:VALUE`` text for
+    ``getNumber``/``getStatus``/``getStatusV2``/``getBalance``/``setStatus`` and
+    JSON for ``getPrices``/``getServicesList``/``getCountries``.
     """
 
     def __init__(self, api_key: str, api_url: str, timeout: float,
@@ -383,8 +376,8 @@ class GrizzlyClient:
     def get_countries(self) -> dict:
         """Return the raw getCountries dict: {<code>: {id, eng}, ...}.
 
-        ``getCountries`` is one of the few endpoints that returns a mapping
-        keyed by country code rather than a JSON array.
+        One of the few endpoints returning a mapping keyed by country code
+        rather than a JSON array.
         """
         res = self._get("getCountries")
         return res.get("json", {})
@@ -407,9 +400,7 @@ class GrizzlyClient:
         flat ``service_country -> price`` map the bot once assumed. The old
         filter (``key.startswith(service + "_")``) matched neither the country
         key nor the nested shape, so it skipped every entry, always returned
-        ``None``, and left the price cap (999) as the fallback — which is what
-        made the balance gate reject no-cap requests and sent
-        ``getNumber`` with an empty country.
+        ``None``, and left the price cap (999) as the fallback.
         """
         prices = self.get_prices(service=service)
         if not prices:
@@ -502,6 +493,7 @@ class Acquisition:
     activation_id: str = ""
     phone_number: str = ""
     service: str = ""
+    service_name: str = ""  # full Grizzly service name; "" when unknown
     country: str = ""
     poll_count: int = 0
     error: Optional[str] = None
@@ -516,9 +508,8 @@ class Acquisition:
 class _Browse:
     """Live browse session for one channel's services/countries listing.
 
-    ``last_msg`` is the page currently shown in the channel (so it can be
-    deleted before the next one); ``command_msg`` is the original command,
-    deleted once its page is shown so it doesn't linger.
+    ``last_msg`` is the page currently shown (deleted before the next page);
+    ``command_msg`` is the original command, deleted once its page is shown.
     """
     header: str
     total: int
@@ -530,10 +521,10 @@ class _Browse:
 async def _poll_loop(grizzly: GrizzlyClient, config: Config) -> Acquisition:
     """Poll Grizzly until a number is acquired or the outer timeout cancels us.
 
-    ``NO_NUMBERS`` (and any other non-terminal body) is transient: Grizzly keeps
-    the request open and returns a number on a later poll, so we keep polling.
-    The hard timeout is imposed by :func:`acquire` (``asyncio.wait_for``), which
-    cancels this coroutine when ``timeout`` elapses.
+    ``NO_NUMBERS`` is transient: Grizzly keeps the request open and returns a
+    number on a later poll, so we keep polling. The hard timeout is imposed by
+    :func:`acquire` (``asyncio.wait_for``), which cancels this coroutine when
+    ``timeout`` elapses.
     """
     sleep_time = config.poll_interval
     poll_count = 0
@@ -559,8 +550,8 @@ async def acquire(grizzly: GrizzlyClient, config: Config,
     """Poll Grizzly until a number is acquired or the timeout elapses.
 
     Blocking HTTP runs via :func:`asyncio.to_thread` so the event loop stays
-    responsive. ``asyncio.wait_for`` imposes the hard ``timeout`` and cancels the
-    underlying poll coroutine on timeout.
+    responsive; ``asyncio.wait_for`` imposes the hard ``timeout`` and cancels
+    the underlying poll coroutine on timeout.
     """
     try:
         return await asyncio.wait_for(_poll_loop(grizzly, config), timeout=timeout)
@@ -572,14 +563,14 @@ async def acquire(grizzly: GrizzlyClient, config: Config,
 async def _sms_monitor(grizzly: GrizzlyClient, config: Config,
                        activation_id: str, country: str, service: str,
                        phone_number: str) -> Acquisition:
-    """Poll getStatusV2 for a code/SMS, auto-cancel on timeout.
+    """Poll getStatusV2 for a code/SMS, auto-canceling on timeout.
 
     Grizzly drives an activation through status labels:
-    ``STATUS_WAIT_CODE`` (code pending) -> ``STATUS_OK:<code>``. The ``smsV2``
-    form (getStatusV2) returns ``verification`` type, ``code``, and ``sms``.
-    Here we wait up to ``sms_timeout_seconds`` for a code; if none arrives we
-    cancel the activation so the number (and balance) are not wasted, then
-    return an ``Acquisition`` describing the outcome for the caller to relay.
+    ``STATUS_WAIT_CODE`` (code pending) -> ``STATUS_OK:<code>``. getStatusV2
+    returns ``verification`` type, ``code``, and ``sms``. We wait up to
+    ``sms_timeout_seconds`` for a code; if none arrives we cancel the
+    activation so the number (and balance) aren't wasted, then return an
+    ``Acquisition`` describing the outcome.
     """
     deadline = loop = None
     try:
@@ -597,10 +588,9 @@ async def _sms_monitor(grizzly: GrizzlyClient, config: Config,
             last_detail = detail.get("json", detail)
             polls += 1
             # getStatusV2 nests the payload under ``sms``::
-            #     {"sms": {"dateTime": ..., "code": "...", "text": "..."}}
-            # Older / v1-style responses put ``code``, ``sms`` and a
-            # ``verification`` status label at the top level, so fall back to
-            # those when the nested ``sms`` object is absent.
+            #     {"sms": {"dateTime": ..., "code": "...", "text": "..."}}.
+            # Older / v1-style responses put code, sms and a verification
+            # label at the top level, so fall back to those if `sms` absent.
             sms_obj = last_detail.get("sms")
             if isinstance(sms_obj, dict):
                 code = sms_obj.get("code")
@@ -643,10 +633,10 @@ class _WatchState:
 
     The watch loop edits ONE message in place every
     :data:`WATCH_EDIT_INTERVAL` seconds, reading this object to render the
-    current status: waiting for a number (``request`` phase), waiting for the
-    code (``code`` phase), or the final result (``done``). A countdown from the
+    current status: waiting for a number (``request`` phase), the code
+    (``code`` phase), or the final result (``done``). A countdown from the
     total expected wait plus a cancel note keeps the user informed while the
-    blocking acquisition / code monitor runs on worker threads.
+    blocking acquisition / monitor runs on worker threads.
     """
 
     def __init__(self, service: str, country: str, request_price: float,
@@ -753,35 +743,34 @@ class GrizzlyBot:
                        api_url=api_url)
         # Message expiry: every bot-posted message is scheduled for deletion
         # after `message_ttl_seconds`. All sends funnel through two fluxer
-        # boundaries -- `Message.send` (the `ctx.send(...)` command replies)
-        # and `Channel.send` (channels from `_safe_post`, the confirmation
-        # prompt, and browse/page-turning) -- so we wrap those once here to
-        # cover every message without touching each call site.
+        # boundaries -- `Message.send` (ctx.send replies) and `Channel.send`
+        # (from `_safe_post`, the confirm prompt, and browse/page-turning) --
+        # so we wrap those once here to cover every message without editing
+        # each call site.
         self._channel_send_raw: Optional[Callable] = None
         self._patch_send_expiry()
-        # Bounded pool: at most ``workers`` acquisitions running at once. Each
-        # running slot corresponds to one active number request.
+        # Bounded pool: at most ``workers`` acquisitions running at once; each
+        # running slot is one active number request.
         self._sem = asyncio.Semaphore(config.workers)
         self._stop_requested = False
-        # Live admin set (base list comes from config; runtime edits mutate
-        # this, not the frozen Config).
+        # Live admin set (base list from config; runtime edits mutate this,
+        # not the frozen Config).
         self.admin_ids = set(config.admin_account_ids)
         # Live authenticated set (users allowed to use the bot). Empty =
-        # everyone. Runtime edits mutate this, not the frozen Config.
+        # everyone; runtime edits mutate this, not the frozen Config.
         self.authenticated_ids = set(config.authenticated_account_ids)
-        # Active number requests, keyed by activation id -> Acquisition.
-        # Tracks every number currently being polled so `stop` can cancel and
-        # report each one. Guarded by a lock: monitors update their entry from
-        # their own thread while the loop stops them from the main thread.
+        # Active number requests: activation id -> Acquisition. Tracks every
+        # number being polled so `stop` can cancel and report each one.
+        # Monitors update their entry from their own thread; the loop stops
+        # them from the main thread, hence the lock.
         self._active: dict[str, Acquisition] = {}
         self._active_lock = threading.Lock()
         # Pending confirmations: message_id -> (asyncio.Event, result_holder).
         # The command awaits the event; on_raw_reaction_add sets the result
-        # (✅ -> proceed, ❌ -> cancel) and fires the event. Guarded by its own
-        # lock, like _active, since reactions fire on the event loop.
+        # (✅ -> proceed, ❌ -> cancel) and fires it.
         self._pending: dict[int, tuple[asyncio.Event, list]] = {}
         self._pending_lock = threading.Lock()
-        # Browse sessions: channel_id -> _Browse. Only one active listing per
+        # Browse sessions: channel_id -> _Browse. One active listing per
         # channel; a bare number in the channel advances it.
         self._browse: dict[str, _Browse] = {}
         self._register(config.command_name)
@@ -790,14 +779,13 @@ class GrizzlyBot:
     def _patch_send_expiry(self) -> None:
         """Wrap the two fluxer send boundaries to auto-delete bot messages.
 
-        Every message the bot sends ultimately goes through exactly one of two
-        ``fluxer`` methods: :meth:`Message.send` (what ``ctx.send(...)`` and
-        ``command_msg.send(...)`` invoke) or :meth:`Channel.send` (channels
-        fetched by ``fetch_channel`` / ``_get_channel`` and used by
-        ``_safe_post``, the confirmation prompt, and the browse/page-turning
-        helpers). Wrapping both here means every bot message is scheduled for
-        deletion after ``message_ttl_seconds`` without editing a single call
-        site.
+        Every bot message goes through exactly one of two ``fluxer`` methods:
+        :meth:`Message.send` (what ``ctx.send(...)`` and ``command_msg.send``
+        invoke) or :meth:`Channel.send` (channels fetched by
+        ``fetch_channel`` / ``_get_channel`` and used by ``_safe_post``, the
+        confirm prompt, and browse/page-turning). Wrapping both means every
+        bot message is scheduled for deletion after ``message_ttl_seconds``
+        without editing a single call site.
 
         The original coroutine is kept and awaited so behaviour is identical;
         we only add an ``asyncio.call_later`` scheduled deletion and swallow
@@ -816,9 +804,9 @@ class GrizzlyBot:
                 msg_id = getattr(msg, "id", None)
                 if not msg_id:
                     return
-                # Already gone (deleted by a prior turn / by the user): nothing
-                # to do. Scheduling a delete against a missing message would
-                # raise NotFound, so skip it.
+                # Already gone (deleted earlier / by the user): nothing to do.
+                # Scheduling a delete against a missing message would raise
+                # NotFound, so skip it.
                 loop.call_later(ttl, msg.delete)
             except Exception:  # noqa: BLE001 — a failed schedule must never break a send
                 pass
@@ -834,7 +822,7 @@ class GrizzlyBot:
         # Wrap Channel.send (covers fetch_channel().send / _get_channel().send).
         def _wrap_channel(cls):
             original_send = cls.send
-            # Keep a TTL-free reference before we wrap it: the live "watch"
+            # Keep a TTL-free reference before wrapping it: the live "watch"
             # message is edited in place for a while, so it must not be
             # auto-deleted at `message_ttl_seconds`.
             if self._channel_send_raw is None:
@@ -858,26 +846,26 @@ class GrizzlyBot:
 
     # -- auth helpers ------------------------------------------------------
     def _is_admin(self, ctx) -> bool:
-        """Admin-only guard: the caller's Fluxer account id must be listed."""
+        """True if the caller's Fluxer account id is in the admin list."""
         account_id = str(getattr(ctx.author, "id", ""))
         return account_id in self.admin_ids
 
     def _is_authenticated(self, ctx) -> bool:
-        """Access guard: empty allowlist = everyone; otherwise the caller's id."""
+        """True if the caller's id is allowed (empty allowlist = everyone)."""
         if not self.authenticated_ids:
             return True
         account_id = str(getattr(ctx.author, "id", ""))
         return account_id in self.authenticated_ids
 
     async def _require_admin(self, ctx) -> bool:
-        """Admin guard; reply and return False if the caller isn't an admin."""
+        """Guard for admin commands; replies and returns False if not admin."""
         if not self._is_admin(ctx):
             await ctx.send("🚫 Admins only.")
             return False
         return True
 
     async def _require_authenticated(self, ctx, service: str) -> bool:
-        """Access guard for number requests; reply and return False if denied."""
+        """Guard for number requests; replies and returns False if denied."""
         if self._is_authenticated(ctx):
             return True
         if self.authenticated_ids:
@@ -935,15 +923,15 @@ class GrizzlyBot:
             max_price = tokens[2] if len(tokens) > 2 else ""
             await self._start_acquisition(ctx, service, max_price)
 
-        # `!g` is a short alias for `!grizzly`; the alias must not shadow the
-        # `getServicesList`/`getStatusV2`-style `g...` lookups elsewhere, so it
-        # points at the exact same handler above.
+        # `!g` is a short alias for `!grizzly`. It points at the exact same
+        # handler above (the `g...` getServicesList/statusV2 lookups elsewhere
+        # live on the client, not here, so no shadowing).
         @self.bot.command("g")
         async def _g_alias(ctx) -> None:
             return await grizzly(ctx)
 
         # Bare-number page turning: once a `!grizzly services`/`countries`
-        # listing is browsing a channel, a bare number message advances it
+        # listing is browsing a channel, a bare-number message advances it
         # (deleting the old page + the number message). Registered as a
         # first-class event so it survives even when the command dispatcher
         # above has already handled (or ignored) the message.
@@ -968,8 +956,7 @@ class GrizzlyBot:
         # message with ✅ / ❌ reactions and awaits this handler to learn
         # whether the user proceeded or cancelled. Without this registration
         # the confirmation always times out at `CONFIRMATION_TIMEOUT_SECONDS`
-        # and fails open (the request just proceeds), so the "confirm" becomes
-        # a 60s delay instead of a gate.
+        # and fails open, turning the "confirm" into a 60s delay.
         @self.bot.event
         async def on_raw_reaction_add(raw) -> None:
             try:
@@ -994,8 +981,8 @@ class GrizzlyBot:
                 return
             ev = pending[0]
             with self._pending_lock:
-                # Guard against a late reaction firing after the timeout: if the
-                # message has already been popped, this is a stale event.
+                # Guard against a late reaction after the timeout: if the
+                # message was already popped, this is a stale event.
                 if self._pending.get(int(raw.message_id)) is not pending:
                     return
                 ev.set()
@@ -1036,8 +1023,7 @@ class GrizzlyBot:
 
         # Reject unknown services up front rather than letting the price lookup
         # return nothing (cheapest == None), which would fall back to the
-        # default country and send a getNumber that polls until the acquisition
-        # timeout instead of failing immediately.
+        # default country and poll getNumber until the acquisition timeout.
         try:
             services = await asyncio.to_thread(self.grizzly.get_services)
         except requests.RequestException as e:
@@ -1060,17 +1046,17 @@ class GrizzlyBot:
             await ctx.send("⏹️ Bot is stopping — request not started.")
             return
 
-        # Cheapest-country selection: ask Grizzly for prices and pick the
-        # cheapest country (respecting the price cap). Fall back to the default
-        # country if prices are unavailable or nothing is in range.
+        # Cheapest-country selection: pick the cheapest country within the
+        # price cap, falling back to the default country if prices are
+        # unavailable or nothing is in range.
         #
         # `request_price` is the maxPrice actually sent to Grizzly; `gate_price`
-        # is the balance threshold. They are kept separate because when no price
-        # is known we must not send maxPrice=0 (Grizzly returns nothing -> the
-        # acquisition just times out), yet the balance gate must not use the
-        # cap as a ceiling either (comparing against 999 would reject every
-        # request the API would have accepted). The default country request then
-        # carries no maxPrice, so Grizzly returns the service's real list price.
+        # is the balance threshold. Kept separate: when no price is known we
+        # must not send maxPrice=0 (Grizzly returns nothing -> acquisition just
+        # times out), yet the gate must not use the cap as a ceiling either
+        # (comparing against 999 would reject every request the API accepts).
+        # The default-country request carries no maxPrice, so Grizzly returns
+        # the service's real list price.
         target = self.config.default_country
         request_price = cap
         gate_price = cap if max_price else 0.0
@@ -1084,13 +1070,12 @@ class GrizzlyBot:
             return
         if cheapest:
             target, _name, price = cheapest
-            # The price cap is the highest the user is willing to pay; the
-            # country's actual list price is the lowest we must allow. We set
-            # maxPrice = min(cap, price) so the number request stays inside
-            # the user's budget while still allowing the chosen country.
+            # Cap is the max the user will pay; the country's list price is the
+            # min we must allow. maxPrice = min(cap, price) keeps the request
+            # inside the user's budget while allowing the chosen country.
             request_price = min(cap, price)
-            # The user can never be charged more than the chosen country's
-            # list price, so that becomes the balance threshold.
+            # The user is never charged more than this country's list price,
+            # so that becomes the balance threshold.
             gate_price = request_price
             LOG.info("cheapest %s: country=%s price=%.2f (cap %.2f)",
                      service, target, price, gate_price)
@@ -1123,8 +1108,7 @@ class GrizzlyBot:
         )
 
         # Optional confirm-before-buy. When enabled, ask the user to confirm
-        # by reacting ✅ (proceed) or ❌ (cancel) before we actually request
-        # the number. When disabled, the request proceeds as before.
+        # by reacting ✅ (proceed) or ❌ (cancel) before requesting the number.
         if self.config.confirmation_required:
             proceed = await self._confirmation(
                 "👉 Confirm purchase: request a " + service +
@@ -1141,13 +1125,11 @@ class GrizzlyBot:
                 return
 
         # Live "watch" message. The number IS requested (so `stop` can cancel
-        # it and we pay for it); the old code just went silent here for up to
+        # it and we pay for it); the old code just went silent for up to
         # acquisition_timeout + sms_timeout seconds, so the user never saw the
-        # number or code until the very end -- and the one-shot message was
-        # auto-deleted at 30s (message_ttl_seconds). Instead we post one message
-        # and edit it in place every WATCH_EDIT_INTERVAL seconds, showing a
-        # live countdown, the cost/country/service, and how to cancel, then
-        # flipping to the phone number once acquired and finally to the code.
+        # number or code until the end. Instead we post one message and edit it
+        # in place every WATCH_EDIT_INTERVAL seconds, showing a live countdown
+        # and how to cancel, then flipping to the phone number and finally code.
         watch = _WatchState(
             service=service,
             country=target,
@@ -1163,8 +1145,8 @@ class GrizzlyBot:
             channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
             if raw_channel_send is None:  # pragma: no cover - wrapper always runs
                 raise RuntimeError("channel send handler not available")
-            # TTL-free send: this message stays on screen for the whole
-            # acquisition + wait, so it must not be auto-deleted at 30s.
+            # TTL-free send: stays on screen for the whole acquisition + wait,
+            # so it must not be auto-deleted at 30s.
             watch_msg = await raw_channel_send(
                 channel, content=watch.text(start_time)
             )
@@ -1198,8 +1180,8 @@ class GrizzlyBot:
                 watch.phone_number = acquisition.phone_number
                 watch.activation_id = acquisition.activation_id
                 watch.phase = "code"
-                # Register it so `stop` knows about it (with its cost) and
-                # track whether it's still active until the monitor finishes.
+                # Register so `stop` knows about it (with cost) and track
+                # until the monitor finishes.
                 with self._active_lock:
                     self._active[acquisition.activation_id] = Acquisition(
                         acquisition.activation_id, acquisition.phone_number,
@@ -1212,15 +1194,15 @@ class GrizzlyBot:
                     country=acquisition.country, service=acquisition.service,
                     phone_number=acquisition.phone_number,
                 )
-                # The number was paid for at `request_price`; carry it onto the
-                # monitor result so feedback reports the real amount spent.
+                # Paid for at `request_price`; carry it onto the monitor result
+                # so feedback reports the real amount spent.
                 monitor.cost = request_price
                 watch.code = monitor.code
                 watch.sms = monitor.sms
                 watch.cancelled = monitor.cancelled
                 watch.poll_count = monitor.poll_count
                 watch.done = True
-                # Drop the registration now the number is done.
+                # Drop registration now the number is done.
                 with self._active_lock:
                     self._active.pop(acquisition.activation_id, None)
         except Exception as e:  # noqa: BLE001 -- report, don't crash the loop.
@@ -1229,8 +1211,8 @@ class GrizzlyBot:
                 watch.error = f"internal error: {e}"
             watch.done = True
         finally:
-            # Release exactly once: `stop` holds the slot for the lifetime of
-            # the number, so it must stay held until the monitor returns.
+            # Release once: `stop` holds the slot for the number's lifetime,
+            # so it must stay held until the monitor returns.
             self._sem.release()
             if not watch_task.done():
                 watch_task.cancel()
@@ -1255,13 +1237,13 @@ class GrizzlyBot:
 
     # -- post-back helpers -------------------------------------------------
     async def _confirmation(self, prompt: str) -> bool:
-        """Ask the user to confirm a number purchase by reacting.
+        """Ask the user to confirm a purchase by reacting.
 
-        Posts ``prompt`` to the configured channel, reacts it with ✅ and ❌,
-        then awaits the user's reaction. Returns True on ✅ (proceed) or on
-        timeout (we let the request continue so we never block the queue
-        forever); False on ❌ (cancel). The bot ignores its own reactions;
-        the pending event is set/fired/cleared by ``on_raw_reaction_add``.
+        Posts ``prompt`` to the channel, reacts it with ✅ / ❌, then awaits
+        the user's reaction. Returns True on ✅ (proceed) or on timeout (lets
+        the request continue so we never block the queue); False on ❌
+        (cancel). The bot ignores its own reactions; the pending event is
+        set/fired/cleared by ``on_raw_reaction_add``.
         """
         try:
             channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
@@ -1277,9 +1259,9 @@ class GrizzlyBot:
         except Exception as e:  # noqa: BLE001
             LOG.warning("add confirmation reactions failed: %s", e)
 
-        # Wait for the user's reaction, bounded by a timeout. asyncio.Event is
-        # used (not threading.Event) so awaiting it never blocks the loop —
-        # the reaction handler that sets it runs on the same loop.
+        # Await the user's reaction, bounded by a timeout. asyncio.Event (not
+        # threading.Event) so awaiting never blocks the loop — the reaction
+        # handler that sets it runs on the same loop.
         ev = asyncio.Event()
         result = [True]
         with self._pending_lock:
@@ -1340,8 +1322,8 @@ class GrizzlyBot:
     async def _safe_post(self, text: str) -> None:
         """Post to the channel, recovering from a closed bot connection.
 
-        The original command's ctx is gone once a thread completes, so we post
-        by channel ID: fetch the channel and call its ``send``.
+        The command's ctx is gone once a thread completes, so we post by
+        channel ID: fetch the channel and call its ``send``.
         """
         try:
             channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
@@ -1354,7 +1336,7 @@ class GrizzlyBot:
 
         ``message`` may be a Message or a command ctx (both expose channel_id /
         id and a ``delete`` method). Logs and swallows failures so a stale
-        reference never crashes the event loop.
+        reference never crashes the loop.
         """
         try:
             await message.delete()
@@ -1373,13 +1355,13 @@ class GrizzlyBot:
 
     # -- stop --------------------------------------------------------------
     async def _cmd_stop(self, ctx) -> None:
-        # Snapshot the active numbers under the lock so we can cancel each one
-        # and report it, even if a monitor mutates the dict concurrently.
+        # Snapshot active numbers under the lock so we can cancel/report each
+        # one, even if a monitor mutates the dict concurrently.
         with self._active_lock:
             active = dict(self._active)
 
         # Ask every active number to cancel itself (sets status -1 with the
-        # cost we already paid).
+        # cost already paid).
         cancelled_cost = 0.0
         report = []
         for activation_id, acq in active.items():
@@ -1408,10 +1390,9 @@ class GrizzlyBot:
                          f"`{cancelled_cost:.2f}` spent")
             await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
 
-        # Stop the loop only *after* the confirmation reply has been awaited.
-        # (The reply must go out first: once the loop is stopped there is no
-        # chance for a pending await to resume, so the reply would never be
-        # delivered.)
+        # Stop the loop only *after* the confirmation reply is awaited: the
+        # reply must go out first, since once the loop is stopped a pending
+        # await can't resume and the reply would never be delivered.
         try:
             asyncio.get_running_loop().stop()
         except RuntimeError:
@@ -1431,12 +1412,11 @@ class GrizzlyBot:
         """Split command tokens into ``(filter, page)``.
 
         A trailing integer selects the page; a trailing alphabetic token
-        selects a filter. A letter may be any case and is lower-cased for the
-        query, but its original case is preserved (``filter_case``) so the
-        header can show exactly what the user typed. Anything that is neither
-        digits nor letters is ignored. With no letter present the listing shows
-        the full set (the pre-1.1 behaviour); with a letter present it filters
-        to entries starting with that letter (case-insensitive).
+        selects a filter. The letter is lower-cased for the query but its
+        original case is preserved (``filter_case``) so the header shows
+        exactly what the user typed; non-alphanumeric tokens are ignored. With
+        no letter present the listing shows the full set (pre-1.1 behaviour);
+        with a letter present it filters to entries starting with that letter.
         """
         query = ""
         query_case = ""
@@ -1457,18 +1437,17 @@ class GrizzlyBot:
         """List services with text search and pagination.
 
         Usage:
-            `!grizzly services`                 page 1 of all services
-            `!grizzly services 21`              page 21 of all services
-            `!grizzly services E`               services starting with "e"
-            `!grizzly services wx`        services starting with "w"
-            `!grizzly services wx 3`      starting with "w" on page 3
-            `<number>`                          after a listing, jump to that page
+            `!grizzly services`         page 1 of all services
+            `!grizzly services 21`      page 21 of all services
+            `!grizzly services E`       services starting with "e"
+            `!grizzly services wx`      services starting with "w"
+            `!grizzly services wx 3`    starting with "w" on page 3
+            `<number>`                  after a listing, jump to that page
 
-        The ``args`` are the tokens after the ``services`` subcommand. A trailing
-        integer is the page; a trailing letter is a first-letter filter
-        (any case); otherwise any other token is a free-text query. The listing
-        is shown one page at a time (default page 1) and the command message is
-        removed; a following bare number advances through the pages.
+        ``args`` are the tokens after ``services``. A trailing integer is the
+        page; a trailing letter is a first-letter filter (any case); otherwise
+        any token is a free-text query. Shown one page at a time (default 1)
+        with the command message removed; a following bare number advances.
         """
         args = args or []
         query, query_case, page = self._classify_tokens(args)
@@ -1499,15 +1478,14 @@ class GrizzlyBot:
         """List countries with letter/first-code filtering and pagination.
 
         Usage:
-            `!grizzly countries`              page 1 of all countries
-            `!grizzly countries 21`           page 21 of all countries
-            `!grizzly countries E`            countries whose code/name starts with "e"
-            `!grizzly countries e`            (case-insensitive; header shows "e")
+            `!grizzly countries`        page 1 of all countries
+            `!grizzly countries 21`     page 21 of all countries
+            `!grizzly countries E`      country code/name starting with "e"
+            `!grizzly countries e`      (case-insensitive; header shows "e")
 
         A trailing integer is the page; a trailing letter (any case) filters to
-        entries whose country code or name starts with that letter; otherwise
-        the full set is listed. The listing is shown one page at a time
-        (default page 1).
+        entries whose code or name starts with that letter; otherwise the full
+        set is listed, one page at a time (default page 1).
         """
         args = args or []
         query, query_case, page = self._classify_tokens(args)
@@ -1536,9 +1514,9 @@ class GrizzlyBot:
     def _format_bodies(header, rows) -> list[str]:
         """Split ``(code, name)`` rows into Discord-sized page strings.
 
-        Each page stays under the ~1990-char limit: rows are appended one at a
-        time and a page is flushed the instant the next row would overflow, so
-        every entry still appears.
+        Each page stays under ~1990 chars: rows are appended one at a time and
+        a page is flushed the instant the next row would overflow, so every
+        entry still appears.
         """
         if not rows:
             return [f"{header} (none)"]
@@ -1562,10 +1540,10 @@ class GrizzlyBot:
     async def _start_browse(self, command_msg, header, rows, page: int) -> None:
         """Show one page of a listing and enable bare-number page turning.
 
-        Posts the requested page to the channel and registers a browse session
-        for that channel; the originating command message is deleted so the
-        channel stays clean. Page 1 is shown by default (this fixes the old
-        behaviour of dumping every page at once).
+        Posts the requested page and registers a browse session for the
+        channel; the command message is deleted so the channel stays clean.
+        Page 1 is shown by default (fixing the old behaviour of dumping every
+        page at once).
         """
         bodies = self._format_bodies(header, rows)
         total = len(bodies)
@@ -1679,9 +1657,9 @@ class GrizzlyBot:
         """Admin-only: manage the set of users allowed to use the bot.
 
         `!grizzly auth add <id>` / `remove <id>` manage the allowlist at
-        runtime; `!grizzly auth list` shows it. When the allowlist is empty the
-        bot is open to everyone. Runtime edits are in-memory (survive a restart
-        only if the list is also in `config.json`).
+        runtime; `!grizzly auth list` shows it. Empty allowlist = open to
+        everyone. Runtime edits are in-memory (survive a restart only if the
+        list is also in `config.json`).
         """
         if not self._require_admin(ctx):
             return
@@ -1725,10 +1703,9 @@ class GrizzlyBot:
     async def _cmd_admin(self, ctx, args=None) -> None:
         """Admin-only commands (mirrors Fluxcord's ``AdminAccountIds``).
 
-        `!grizzly admin add <id>` / `!grizzly admin remove <id>` manage the
-        admin list at runtime; `!grizzly admin list` shows it. Runtime edits
-        are in-memory (survive a restart only if the list is also in
-        `config.json`).
+        `!grizzly admin add <id>` / `remove <id>` manage the admin list at
+        runtime; `!grizzly admin list` shows it. Runtime edits are in-memory
+        (survive a restart only if the list is also in `config.json`).
         """
         if not self._is_admin(ctx):
             await ctx.send("🚫 Admins only.")
