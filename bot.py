@@ -1463,8 +1463,7 @@ class GrizzlyBot:
         rows = [(str(s.get("code")), str(s.get("name") or "").strip())
                 for s in services if s.get("code")]
         if query:
-            rows = [r for r in rows
-                    if r[1].lower().startswith(query) or r[0].startswith(query)]
+            rows = [r for r in rows if r[1].lower().startswith(query)]
         if not rows:
             await ctx.send("🔎 No services match that filter.")
             return
@@ -1500,8 +1499,8 @@ class GrizzlyBot:
         rows = [(str(code), str(info.get("eng", info.get("name", ""))).strip())
                 for code, info in countries.items() if info]
         if query:
-            rows = [r for r in rows
-                    if r[0].startswith(query) or r[1].lower().startswith(query)]
+            # Filter on the full country name only (not the country code).
+            rows = [r for r in rows if r[1].lower().startswith(query)]
         if not rows:
             await ctx.send("🔎 No countries match that filter.")
             return
@@ -1516,14 +1515,21 @@ class GrizzlyBot:
 
         Entries are laid out in a 3-column grid (three cells per line) so a
         listing of hundreds of services/countries stays short instead of one
-        entry per line. Each cell is ``code name``. Each page stays under
-        ~1990 chars: cells are packed greedily into rows of three and a page
-        is flushed the instant the next row would overflow the budget, so
-        every entry still appears.
+        entry per line. Each cell is ``code name``; names are padded to a
+        common width so the code/name columns line up evenly across every row.
+        Each page stays under ~1990 chars: cells are packed greedily into rows
+        of three and a page is flushed the instant the next row would overflow
+        the budget, so every entry still appears.
         """
         if not rows:
             return [f"{header} (none)"]
-        cells = [f"{code} {name}".strip() for code, name in rows]
+        # Pad code and name to fixed widths so the columns line up evenly.
+        code_w = max((len(code) for code, _ in rows), default=0)
+        name_w = max((len(name) for _, name in rows), default=0)
+        cell_w = code_w + 1 + name_w
+        def cell(code, name):
+            return f"{code:<{code_w}} {name:<{name_w}}"
+        cells = [cell(code, name) for code, name in rows]
         cols = 3
         limit = 1990
         bodies: list[str] = []
@@ -1542,13 +1548,14 @@ class GrizzlyBot:
             lines.append(line)
             page_len += cost
 
-        for cell in cells:
-            row.append(cell)
+        for entry in cells:
+            row.append(entry)
             if len(row) == cols:
-                add_line("  ".join(row))
+                # rstrip only removes the trailing padding of the last cell.
+                add_line("  ".join(row).rstrip())
                 row = []
         if row:
-            add_line("  ".join(row))
+            add_line("  ".join(row).rstrip())
         if lines:
             bodies.append("\n".join(lines))
         return bodies
