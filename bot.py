@@ -773,6 +773,13 @@ class GrizzlyBot:
         # Browse sessions: channel_id -> _Browse. One active listing per
         # channel; a bare number in the channel advances it.
         self._browse: dict[str, _Browse] = {}
+        # Messages we've posted that are eligible for deletion (everything the
+        # bot sends except the live watch message, which is posted through the
+        # raw, un-TTL'd send). Purged on each new command and via the per-message
+        # TTL, so a channel never accumulates stale responses while a new
+        # request is underway.
+        self._tracked_messages: set[object] = set()
+        self._tracked_lock = threading.Lock()
         self._register(config.command_name)
 
     # -- message expiry ----------------------------------------------------
@@ -814,6 +821,7 @@ class GrizzlyBot:
         async def _sent_delete(original, *args, **kwargs):
             msg = await original(*args, **kwargs)
             try:
+                self._tracked_messages.add(msg)
                 _schedule_delete(msg, asyncio.get_event_loop())
             except RuntimeError:
                 pass
@@ -880,6 +888,12 @@ class GrizzlyBot:
         async def grizzly(ctx) -> None:
             # ctx is a Message; ctx.content is the full "!grizzly ..." text.
             tokens = ctx.content.split()
+            # Clear any stale bot responses before this command runs: every
+            # bot message except the live watch message is eligible for deletion,
+            # so a channel never keeps an old one around while a new request
+            # starts. (A 30s auto-delete also runs per message; this just does
+            # it immediately on the next command.)
+            await self._purge_responses()
             if len(tokens) < 2:  # bare prefix/command with no args
                 await ctx.send(self.help_text())
                 return
@@ -1342,6 +1356,22 @@ class GrizzlyBot:
             await message.delete()
         except Exception:  # noqa: BLE001 — never crash the loop on a delete
             LOG.warning("delete failed")
+        with self._tracked_lock:
+            self._tracked_messages.discard(message)
+
+    async def _purge_responses(self) -> None:
+        """Delete every bot-posted response except the live watch message.
+
+        Called at the start of each command so a channel never keeps a stale
+        response around while a new request runs. The live "requesting a
+        number" watch message is exempt: it's posted through the raw,
+        un-TTL'd send and is never tracked.
+        """
+        with self._tracked_lock:
+            tracked = list(self._tracked_messages)
+            self._tracked_messages.clear()
+        for msg in tracked:
+            await self._safe_delete(msg)
 
     async def _get_channel(self, channel_id) -> object:
         """Fetch (and cache) the channel object for the current listing."""
