@@ -62,7 +62,7 @@ import signal
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import fluxer
 import requests
@@ -73,6 +73,10 @@ LOG = logging.getLogger("grizzly-fluxer")
 # How long (seconds) to wait for a reaction on a confirm-before-buy message
 # before giving up (and continuing with the request).
 CONFIRMATION_TIMEOUT_SECONDS = 60.0
+
+# How often (seconds) the live "requesting a number" message is refreshed
+# while waiting for a number and then for the code.
+WATCH_EDIT_INTERVAL = 5
 
 
 def _flag_emoji(country_code: str) -> str:
@@ -634,6 +638,96 @@ async def _sms_monitor(grizzly: GrizzlyClient, config: Config,
         await asyncio.sleep(sleep_time)
 
 
+class _WatchState:
+    """Mutable state backing the live "requesting a number" watch message.
+
+    The watch loop edits ONE message in place every
+    :data:`WATCH_EDIT_INTERVAL` seconds, reading this object to render the
+    current status: waiting for a number (``request`` phase), waiting for the
+    code (``code`` phase), or the final result (``done``). A countdown from the
+    total expected wait plus a cancel note keeps the user informed while the
+    blocking acquisition / code monitor runs on worker threads.
+    """
+
+    def __init__(self, service: str, country: str, request_price: float,
+                 country_name: str, acquisition_timeout: float,
+                 sms_timeout: float):
+        self.service = service
+        self.country = country
+        self.request_price = request_price
+        self.country_name = country_name
+        self.acquisition_timeout = acquisition_timeout
+        self.sms_timeout = sms_timeout
+        self.total_wait = acquisition_timeout + sms_timeout
+        self.phase = "request"          # "request" | "code"
+        self.phone_number = ""
+        self.activation_id = ""
+        self.code: Optional[str] = None
+        self.sms: Optional[str] = None
+        self.error: Optional[str] = None
+        self.cancelled = False
+        self.poll_count = 0
+        self.done = False
+
+    def text(self, start_time: float) -> str:
+        """Render the message for the current phase (final text once ``done``)."""
+        if self.done:
+            return self.final_text()
+        remaining = max(0, self.total_wait - (time.monotonic() - start_time))
+        svc = self.service.replace("`", "\\`")
+        if self.phase == "request":
+            country = (f"\nCountry: {_country_name(self.country, self.country_name)}"
+                       if self.country and self.country_name else "")
+            return (
+                f"🔄 Requesting number for `{svc}`{country}"
+                + f"\n💰 Cost: `{self.request_price:.2f}`"
+                + "\n📌 Cancel anytime with `!g stop`"
+                + f"\n⏳ Waiting for a number… ({remaining:.0f}s left, "
+                  f"poll {self.poll_count})"
+            )
+        # phase == "code": the number has been acquired, waiting for the code.
+        return (
+            f"📱 Number acquired: `{self.phone_number.replace(chr(96), chr(92)+chr(96))}`"
+            + f"\nService: `{svc}`"
+            + f"\nCountry: {_country_name(self.country, self.country_name)}"
+            + "\n📨 Code: waiting…"
+            + f"\n💰 Cost: `{self.request_price:.2f}`"
+            + "\n📌 Cancel anytime with `!g stop`"
+            + f"\n⏳ Waiting for the code… ({remaining:.0f}s left, "
+              f"polled {self.poll_count} time(s))"
+        )
+
+    def final_text(self) -> str:
+        """Render the finished message: the number, code, or outcome."""
+        svc = self.service.replace("`", "\\`")
+        if self.error:
+            body = f"❌ Could not acquire a number for `{svc}`"
+            if self.error:
+                body += f": {self.error}"
+            if self.country and self.country_name:
+                body += f"\nCountry: {_country_name(self.country, self.country_name)}"
+            return body
+        # An activation was created: show the phone, then the code/outcome.
+        body = (
+            f"📱 Number: `{self.phone_number.replace(chr(96), chr(92)+chr(96))}`"
+            + f"\nService: `{svc}`"
+        )
+        if self.activation_id:
+            body += f"\nID: `{self.activation_id}`"
+        if self.code is not None:
+            body += f"\n🔢 Code: `{self.code.replace(chr(96), chr(92)+chr(96))}`"
+        elif self.cancelled:
+            body += (f"\n❌ Timed out — no code within "
+                     f"{self.sms_timeout:.0f}s — auto-cancelled to save balance.")
+        else:
+            body += ("\n❓ No code received (activation still valid). Run "
+                     "`!grizzly status2 <id>` to check it later.")
+        body += f"\n💰 Cost: `{self.request_price:.2f}`"
+        if self.sms:
+            body += f"\n📨 SMS: `{self.sms.replace(chr(96), chr(92)+chr(96))}"
+        return body
+
+
 # ---------------------------------------------------------------------------
 # Grizzly bot (fluxer-py based)
 # ---------------------------------------------------------------------------
@@ -663,6 +757,7 @@ class GrizzlyBot:
         # and `Channel.send` (channels from `_safe_post`, the confirmation
         # prompt, and browse/page-turning) -- so we wrap those once here to
         # cover every message without touching each call site.
+        self._channel_send_raw: Optional[Callable] = None
         self._patch_send_expiry()
         # Bounded pool: at most ``workers`` acquisitions running at once. Each
         # running slot corresponds to one active number request.
@@ -739,7 +834,11 @@ class GrizzlyBot:
         # Wrap Channel.send (covers fetch_channel().send / _get_channel().send).
         def _wrap_channel(cls):
             original_send = cls.send
-
+            # Keep a TTL-free reference before we wrap it: the live "watch"
+            # message is edited in place for a while, so it must not be
+            # auto-deleted at `message_ttl_seconds`.
+            if self._channel_send_raw is None:
+                self._channel_send_raw = original_send
             async def send(self, *args, **kwargs):
                 return await _sent_delete(original_send, self, *args, **kwargs)
 
@@ -1041,35 +1140,118 @@ class GrizzlyBot:
                 await ctx.send("❌ Request cancelled — no number was requested.")
                 return
 
-        acquisition = await acquire(self.grizzly, self.config, timeout=self.config.acquisition_timeout_seconds)
-        # Always release the slot, then post back.
-        self._sem.release()
-        if acquisition.error is not None:
-            await self._post_error(acquisition, request_price)
-            return
+        # Live "watch" message. The number IS requested (so `stop` can cancel
+        # it and we pay for it); the old code just went silent here for up to
+        # acquisition_timeout + sms_timeout seconds, so the user never saw the
+        # number or code until the very end -- and the one-shot message was
+        # auto-deleted at 30s (message_ttl_seconds). Instead we post one message
+        # and edit it in place every WATCH_EDIT_INTERVAL seconds, showing a
+        # live countdown, the cost/country/service, and how to cancel, then
+        # flipping to the phone number once acquired and finally to the code.
+        watch = _WatchState(
+            service=service,
+            country=target,
+            request_price=request_price,
+            country_name=(cheapest[1] if cheapest else ""),
+            acquisition_timeout=self.config.acquisition_timeout_seconds,
+            sms_timeout=self.config.sms_timeout_seconds,
+        )
+        start_time = time.monotonic()
+        watch_msg = None
+        try:
+            raw_channel_send = self._channel_send_raw
+            channel = await self.bot.fetch_channel(self.config.fluxer_channel_id)
+            if raw_channel_send is None:  # pragma: no cover - wrapper always runs
+                raise RuntimeError("channel send handler not available")
+            # TTL-free send: this message stays on screen for the whole
+            # acquisition + wait, so it must not be auto-deleted at 30s.
+            watch_msg = await raw_channel_send(
+                channel, content=watch.text(start_time)
+            )
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("watch message post failed: %s", e)
 
-        # Number acquired — register it so `stop` knows about it (with its
-        # cost) and track whether it's still active, then hand it to the SMS
-        # monitor and relay the outcome.
-        self._active[acquisition.activation_id] = Acquisition(
-            acquisition.activation_id, acquisition.phone_number,
-            service=acquisition.service, country=acquisition.country,
-            cost=request_price,
-        )
-        monitor = await _sms_monitor(
-            self.grizzly, self.config,
-            activation_id=acquisition.activation_id,
-            country=acquisition.country, service=acquisition.service,
-            phone_number=acquisition.phone_number,
-        )
-        # The number was paid for at `request_price`; carry it onto the
-        # monitor result so every feedback path (timed-out, code, no-code)
-        # can report the real amount spent.
-        monitor.cost = request_price
-        # Drop the registration now the number is done.
-        with self._active_lock:
-            self._active.pop(acquisition.activation_id, None)
-        await self._post_number(monitor)
+        async def _refresh_watch() -> None:
+            if watch_msg is None:
+                return
+            try:
+                while not watch.done:
+                    await asyncio.sleep(WATCH_EDIT_INTERVAL)
+                    await watch_msg.edit(content=watch.text(start_time))
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001 -- message gone; stop editing.
+                LOG.warning("watch refresh failed (message likely gone)")
+
+        watch_task = asyncio.create_task(_refresh_watch())
+        acquisition = None
+        monitor = None
+        try:
+            acquisition = await acquire(
+                self.grizzly, self.config,
+                timeout=self.config.acquisition_timeout_seconds,
+            )
+            if acquisition.error is not None:
+                watch.error = acquisition.error
+                watch.done = True
+            else:
+                watch.phone_number = acquisition.phone_number
+                watch.activation_id = acquisition.activation_id
+                watch.phase = "code"
+                # Register it so `stop` knows about it (with its cost) and
+                # track whether it's still active until the monitor finishes.
+                with self._active_lock:
+                    self._active[acquisition.activation_id] = Acquisition(
+                        acquisition.activation_id, acquisition.phone_number,
+                        service=acquisition.service, country=acquisition.country,
+                        cost=request_price,
+                    )
+                monitor = await _sms_monitor(
+                    self.grizzly, self.config,
+                    activation_id=acquisition.activation_id,
+                    country=acquisition.country, service=acquisition.service,
+                    phone_number=acquisition.phone_number,
+                )
+                # The number was paid for at `request_price`; carry it onto the
+                # monitor result so feedback reports the real amount spent.
+                monitor.cost = request_price
+                watch.code = monitor.code
+                watch.sms = monitor.sms
+                watch.cancelled = monitor.cancelled
+                watch.poll_count = monitor.poll_count
+                watch.done = True
+                # Drop the registration now the number is done.
+                with self._active_lock:
+                    self._active.pop(acquisition.activation_id, None)
+        except Exception as e:  # noqa: BLE001 -- report, don't crash the loop.
+            LOG.warning("acquisition/monitor failed: %s", e)
+            if not watch.error:
+                watch.error = f"internal error: {e}"
+            watch.done = True
+        finally:
+            # Release exactly once: `stop` holds the slot for the lifetime of
+            # the number, so it must stay held until the monitor returns.
+            self._sem.release()
+            if not watch_task.done():
+                watch_task.cancel()
+            try:
+                await watch_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+        # Final edit to the result (or a plain post if the watch message
+        # couldn't be posted at all), then report the balance (ephemeral).
+        if watch_msg is not None:
+            try:
+                await watch_msg.edit(content=watch.text(start_time))
+            except Exception:  # noqa: BLE001 -- message gone; nothing to do.
+                pass
+            await self._post_balance()
+        elif acquisition is not None and acquisition.error is not None:
+            await self._post_error(acquisition, request_price)
+        elif monitor is not None:
+            await self._post_number(monitor)
+
 
     # -- post-back helpers -------------------------------------------------
     async def _confirmation(self, prompt: str) -> bool:
