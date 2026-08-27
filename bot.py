@@ -1517,28 +1517,19 @@ class GrizzlyBot:
                 )
             self._active.pop(activation_id, None)
 
-        self._stop_requested = True
+        # NOTE: intentionally do NOT set `self._stop_requested = True` here and
+        # do NOT call `self.bot.close()`. `!g stop` must only cancel the active
+        # numbers and leave the bot running, so new requests keep working. The
+        # stop-flag + gateway-close shutdown is reserved for the signal handler
+        # (SIGTERM/SIGINT), which is the only place that should actually tear
+        # the process down.
 
         if not report:
             await ctx.send("✅ No active number requests to stop.")
         else:
             report.append(f"Total cancelled: `{len(report)} number(s)`, "
                          f"`{cancelled_cost:.2f}` spent")
-            await ctx.send("🛑 Stopping active requests:\n" + "\n".join(report))
-
-        # Stop the loop by closing the gateway gracefully: the fluxer
-        # connection loop is `while not self._is_closed:`, so merely setting
-        # the stop *flag* isn't enough -- the loop keeps running and retrying.
-        # `loop.stop()` leaves that retry loop parked inside a pending `connect()`
-        # await, so the process never actually exits (and every subsequent
-        # number request is silently blocked by `_stop_requested`). Closing the
-        # gateway flips `_is_closed`, so the connection loop exits and the
-        # process shuts down. The reply above must be awaited first: once the
-        # loop is closed a pending await can't resume and it would never deliver.
-        try:
-            await self.bot.close()
-        except Exception:  # noqa: BLE001 — best effort; nothing to deliver after
-            LOG.warning("close failed")
+            await ctx.send("🛑 Stopped active requests:\n" + "\n".join(report))
 
     # -- auxiliary commands ------------------------------------------------
     async def _cmd_balance(self, ctx) -> None:
