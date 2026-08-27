@@ -181,6 +181,25 @@ in real secrets before deploying.
 > You only need to fill in the first three. The others are listed here for
 > reference; leave them at their defaults unless you have a reason to override.
 
+## Message cleanup
+
+Fluxer bots leave their messages behind unless you delete them, so this bot
+cleans up the channel automatically. On **every command** (`!grizzly …` /
+`!g …`) it:
+
+- deletes the **stale bot responses** from any previous request (ephemeral
+  replies, and the live watch message once the request has finished),
+- deletes the **command message you just typed** (so the channel stays clean),
+- and schedules a per-message **30s TTL delete** for what remains.
+
+The **incoming Grizzly number / SMS responses are deliberately *not* purged on
+a new command** — they are still in use by whatever request is running, and a
+fresh `!grizzly` from another user must not wipe them. They are removed later,
+either by the per-message `message_ttl_seconds` timer or when you run
+`!grizzly stop`.
+
+To disable the automatic TTL entirely, set `message_ttl_seconds: 0`.
+
 ## Notes
 
 - The **PyPI package** is `fluxer-py`; the **import** name is `fluxer`
