@@ -936,11 +936,14 @@ class GrizzlyBot:
             # ctx is a Message; ctx.content is the full "!grizzly ..." text.
             tokens = ctx.content.split()
             # Clear any stale bot responses before this command runs: every
-            # bot message except the live watch message is eligible for deletion,
-            # so a channel never keeps an old one around while a new request
-            # starts. (A 30s auto-delete also runs per message; this just does
-            # it immediately on the next command.)
-            await self._purge_responses()
+            # bot message except the live watch message (while a request is
+            # live) is eligible for deletion, so a channel never keeps an old
+            # response around while a new request starts. Incoming messages
+            # (Grizzly number/SMS responses) are *not* purged here — only
+            # `!g stop` and the per-message TTL remove them. Then the user's
+            # command message is deleted. (A 30s auto-delete also runs per
+            # message; this just does it immediately on the next command.)
+            await self._purge_responses(ctx)
             if len(tokens) < 2:  # bare prefix/command with no args
                 await ctx.send(self.help_text())
                 return
@@ -1426,7 +1429,9 @@ class GrizzlyBot:
 
         ``message`` may be a Message or a command ctx (both expose channel_id /
         id and a ``delete`` method). Logs and swallows failures so a stale
-        reference never crashes the loop.
+        reference never crashes the loop. Incoming messages (the Grizzly
+        responses posted through the raw send) are not tracked, so we only
+        discard them from the tracked set when they happen to be there.
         """
         try:
             await message.delete()
@@ -1435,19 +1440,27 @@ class GrizzlyBot:
         with self._tracked_lock:
             self._tracked_messages.discard(message)
 
-    async def _purge_responses(self) -> None:
-        """Delete every bot-posted response except the live watch message.
+    async def _purge_responses(self, ctx) -> None:
+        """Delete stale bot-posted responses and the triggering command.
 
-        Called at the start of each command so a channel never keeps a stale
-        response around while a new request runs. The live "requesting a
-        number" watch message is exempt: it's posted through the raw,
-        un-TTL'd send and is never tracked.
+        Deletes every *bot-posted* response currently in the channel — the
+        ephemeral replies plus the watch message once a request is done.
+        Incoming messages (the actual Grizzly number/SMS responses, posted
+        through the raw, un-TTL'd send) are **not** deleted here: only
+        ``!g stop`` and the per-message TTL remove them, so a fresh command
+        never discards a number that's still in use. Finally, the user's
+        command message is deleted so the channel stays clean.
         """
         with self._tracked_lock:
             tracked = list(self._tracked_messages)
             self._tracked_messages.clear()
         for msg in tracked:
             await self._safe_delete(msg)
+        # Delete the triggering command itself.
+        try:
+            await self._safe_delete(ctx)
+        except Exception:  # noqa: BLE001 — ctx already gone; ignore
+            LOG.warning("delete command failed")
 
     async def _get_channel(self, channel_id) -> object:
         """Fetch (and cache) the channel object for the current listing."""
