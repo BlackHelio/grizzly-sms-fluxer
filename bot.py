@@ -1514,27 +1514,43 @@ class GrizzlyBot:
     def _format_bodies(header, rows) -> list[str]:
         """Split ``(code, name)`` rows into Discord-sized page strings.
 
-        Each page stays under ~1990 chars: rows are appended one at a time and
-        a page is flushed the instant the next row would overflow, so every
-        entry still appears.
+        Entries are laid out in a 3-column grid (three cells per line) so a
+        listing of hundreds of services/countries stays short instead of one
+        entry per line. Each cell is ``code name``. Each page stays under
+        ~1990 chars: cells are packed greedily into rows of three and a page
+        is flushed the instant the next row would overflow the budget, so
+        every entry still appears.
         """
         if not rows:
             return [f"{header} (none)"]
-        width = max(len(code) for code, _ in rows)
+        cells = [f"{code} {name}".strip() for code, name in rows]
+        cols = 3
+        limit = 1990
         bodies: list[str] = []
-        current: list[str] = []
-        body_len = 0
-        for code, name in rows:
-            line = f"  {code:<{width}} {name}"
-            add_cost = len(line) + 1 + (len(header) + 2 if current else len(header))
-            if current and body_len + add_cost > 1990:
-                bodies.append("\n".join(current))
-                current = []
-                body_len = 0
-            current.append(line)
-            body_len += add_cost
-        if current:
-            bodies.append("\n".join(current))
+        lines: list[str] = []
+        page_len = 0
+        row: list[str] = []
+
+        def add_line(line: str) -> None:
+            nonlocal page_len
+            cost = len(line) + 1 + (len(header) + 2 if lines else len(header))
+            if lines and page_len + cost > limit:
+                bodies.append("\n".join(lines))
+                lines.clear()
+                page_len = 0
+                cost = len(line) + 1 + len(header)
+            lines.append(line)
+            page_len += cost
+
+        for cell in cells:
+            row.append(cell)
+            if len(row) == cols:
+                add_line("  ".join(row))
+                row = []
+        if row:
+            add_line("  ".join(row))
+        if lines:
+            bodies.append("\n".join(lines))
         return bodies
 
     async def _start_browse(self, command_msg, header, rows, page: int) -> None:
