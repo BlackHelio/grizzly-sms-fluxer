@@ -62,6 +62,15 @@ depending on how many phone numbers you currently have active" -- every
 concurrently fetch as many numbers as your thread limit allows. When a slot
 becomes free (request done or cancelled) a new one may start immediately.
 
+> **Semaphore safety:** acquisition originally leaked the slot if the
+> `ctx.send` post or a pre-request confirmation raised (a transient gateway
+> hiccup, rate limit, or closed connection). Two leaks exhausted the worker
+> pool and every future request blocked forever on `acquire()` — surfacing as
+> "the message was deleted but the bot never responded." Acquisition is now
+> wrapped so the slot is always released. Don't rely on the semaphore alone as
+> a back-pressure limiter — it caps concurrency, it does not stop a flood of
+> requests from queuing.
+
 ## Commands
 
 Default prefix is `!grizzly`. Run `!grizzly help` in the channel for a live copy.
@@ -176,7 +185,7 @@ in real secrets before deploying.
 || `message_ttl_seconds` | no | `30` | Seconds after a bot message is sent before it is auto-deleted; `0` disables |
 || `admin_account_ids` | no | `[]` | JSON list of Fluxer user ids granted admin commands (`auth`, `admin`, `status`, `setstatus`) |
 || `authenticated_account_ids` | no | `[]` | JSON list of Fluxer user ids allowed to request numbers; empty = everyone |
-|| `confirmation_required` | no | `false` | Post a ✅/❌ confirmation before requesting a number |
+|| `confirmation_required` | no | `false` | Post a ✅/❌ confirmation before requesting a number. **Caveat:** on timeout/absence the confirmation currently resolves as "approved" (the request proceeds) — set `confirmation_required: false` if that's not desired. |
 
 > You only need to fill in the first three. The others are listed here for
 > reference; leave them at their defaults unless you have a reason to override.
