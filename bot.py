@@ -1198,29 +1198,43 @@ class GrizzlyBot:
             await self._cmd_topup(ctx)
             return
 
-        await ctx.send(
-            f"🔄 Requesting number for `{service}`"
-            + (f" (max {max_price})" if max_price else "")
-            + (f" → {_country_name(target, cheapest[1])}" if cheapest else "")
-            + f" — @{ctx.author.username}"
-        )
-
-        # Optional confirm-before-buy. When enabled, ask the user to confirm
-        # by reacting ✅ (proceed) or ❌ (cancel) before requesting the number.
-        if self.config.confirmation_required:
-            proceed = await self._confirmation(
-                "👉 Confirm purchase: request a " + service +
-                " number for " + ctx.author.username +
-                (" (max " + max_price + ")") if max_price else "" +
-                " in " + _country_name(target, cheapest[1] if cheapest else "") +
-                " for up to " + f"{gate_price:.2f}" +
-                ". ✅ = buy, ❌ = cancel."
+        # The slot is already held (acquired above). Both awaits below are the
+        # only *unguarded* ones between acquire() and the guaranteed release in
+        # the finally at line ~1316: if either raises (a transient gateway
+        # hiccup, rate limit, or a closed connection) the exception currently
+        # escapes this method WITHOUT releasing the slot, leaking it. Two leaks
+        # exhaust the worker pool and every future request blocks forever on
+        # acquire() — the "message deleted, no output" failure mode. Wrap this
+        # region so the slot is always released before the exception propagates.
+        try:
+            await ctx.send(
+                f"🔄 Requesting number for `{service}`"
+                + (f" (max {max_price})" if max_price else "")
+                + (f" → {_country_name(target, cheapest[1])}" if cheapest else "")
+                + f" — @{ctx.author.username}"
             )
-            if not proceed:
-                # Cancel the slot (never requested a number).
-                self._sem.release()
-                await ctx.send("❌ Request cancelled — no number was requested.")
-                return
+
+            # Optional confirm-before-buy. When enabled, ask the user to confirm
+            # by reacting ✅ (proceed) or ❌ (cancel) before requesting the number.
+            if self.config.confirmation_required:
+                proceed = await self._confirmation(
+                    "👉 Confirm purchase: request a " + service +
+                    " number for " + ctx.author.username +
+                    ((" (max " + max_price + ")") if max_price else "") +
+                    " in " + _country_name(target, cheapest[1] if cheapest else "") +
+                    " for up to " + f"{gate_price:.2f}" +
+                    ". ✅ = buy, ❌ = cancel."
+                )
+                if not proceed:
+                    # Cancel the slot (never requested a number).
+                    self._sem.release()
+                    await ctx.send("❌ Request cancelled — no number was requested.")
+                    return
+        except Exception as e:  # noqa: BLE001 -- release the slot, don't leak it.
+            self._sem.release()
+            LOG.warning("post/confirmation failed for %s: %s", service, e)
+            await self._safe_post(f"⚠️ Could not start the request: {e}")
+            return
 
         # Live "watch" message. The number IS requested (so `stop` can cancel
         # it and we pay for it); the old code just went silent for up to
