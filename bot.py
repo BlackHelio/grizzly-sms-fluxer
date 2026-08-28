@@ -814,13 +814,13 @@ class GrizzlyBot:
         # raw, un-TTL'd send). Purged on each new command and via the per-message
         # TTL, so a channel never accumulates stale responses while a new
         # request is underway.
-        self._tracked_messages: set[object] = set()
+        self._tracked_messages: list[object] = []
         self._tracked_lock = threading.Lock()
         # Live watch messages (posted raw so they survive the TTL and can be
         # edited in place while their request is running). Once a request
         # finishes they move to `_tracked_messages` so a later command can purge
         # them; otherwise an untracked raw message would linger in the channel.
-        self._live_watches: set[object] = set()
+        self._live_watches: list[object] = []
         self._register(config.command_name)
 
     # -- message expiry ----------------------------------------------------
@@ -868,7 +868,7 @@ class GrizzlyBot:
                     pass            # command or the user); nothing left to delete
                 finally:
                     with self._tracked_lock:
-                        self._tracked_messages.discard(msg)
+                        self._tracked_messages.remove(msg)
             try:
                 loop.create_task(_delayed_delete())
             except RuntimeError:
@@ -879,7 +879,7 @@ class GrizzlyBot:
         async def _sent_delete(original, *args, **kwargs):
             msg = await original(*args, **kwargs)
             with self._tracked_lock:
-                self._tracked_messages.add(msg)
+                self._tracked_messages.append(msg)
             if self._schedule_delete is not None:
                 self._schedule_delete(msg, asyncio.get_event_loop())
             return msg
@@ -1270,7 +1270,7 @@ class GrizzlyBot:
             # Record it so we can move it to `_tracked_messages` (or delete it)
             # once the request finishes.
             with self._tracked_lock:
-                self._live_watches.add(watch_msg)
+                self._live_watches.append(watch_msg)
         except Exception as e:  # noqa: BLE001
             LOG.warning("watch message post failed: %s", e)
 
@@ -1339,9 +1339,9 @@ class GrizzlyBot:
             # live set and hand it to `_tracked_messages` so the next command's
             # purge deletes the completed result.
             with self._tracked_lock:
-                self._live_watches.discard(watch_msg)
+                self._live_watches.remove(watch_msg)
                 if watch_msg is not None:
-                    self._tracked_messages.add(watch_msg)
+                    self._tracked_messages.append(watch_msg)
             # The watch was posted through the raw (un-wrapped) send, so it never
             # got a TTL. Schedule one now so a finished result also self-deletes
             # after `message_ttl_seconds` even if no new command purges it.
@@ -1478,7 +1478,7 @@ class GrizzlyBot:
         except Exception:  # noqa: BLE001 — never crash the loop on a delete
             LOG.warning("delete failed")
         with self._tracked_lock:
-            self._tracked_messages.discard(message)
+            self._tracked_messages.remove(message)
 
     async def _purge_responses(self, ctx) -> None:
         """Delete stale bot-posted responses and the triggering command.
@@ -1503,7 +1503,7 @@ class GrizzlyBot:
             await self._safe_delete(msg)
         for watch in live:
             with self._tracked_lock:
-                self._live_watches.discard(watch)
+                self._live_watches.remove(watch)
             try:
                 await watch.delete()  # type: ignore[attr-defined]
             except Exception:  # noqa: BLE001 — already gone; nothing to do
