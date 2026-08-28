@@ -1502,8 +1502,6 @@ class GrizzlyBot:
         for msg in tracked:
             await self._safe_delete(msg)
         for watch in live:
-            with self._tracked_lock:
-                self._live_watches.remove(watch)
             try:
                 await watch.delete()  # type: ignore[attr-defined]
             except Exception:  # noqa: BLE001 — already gone; nothing to do
