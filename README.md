@@ -193,19 +193,32 @@ in real secrets before deploying.
 ## Message cleanup
 
 Fluxer bots leave their messages behind unless you delete them, so this bot
-cleans up the channel automatically. On **every command** (`!grizzly …` /
-`!g …`) it:
+cleans up the channel automatically on **two** schedules:
 
-- deletes the **stale bot responses** from any previous request (ephemeral
-  replies, and the live watch message once the request has finished),
-- deletes the **command message you just typed** (so the channel stays clean),
-- and schedules a per-message **30s TTL delete** for what remains.
+- **Per-message 30s TTL.** Every bot-posted message is scheduled for deletion
+  ~30s after it is sent (configurable via `message_ttl_seconds`; `0` disables).
+  This covers ephemeral replies, confirm prompts, listings, and any message
+  that lingers without being cleared by a command. (The live "requesting a
+  number" watch is excluded from this while it's being edited in place — see
+  below — then gets one once the request finishes.)
+- **On the next command.** On **every command** (`!grizzly …` / `!g …`) the bot
+  also purges immediately:
+  - the **stale bot responses** from any previous request (ephemeral replies,
+    listings, and a previous request's finished watch),
+  - any **live watch** from a superseded request, so only one watch is on
+    screen at a time (otherwise the old and new ones would both stay),
+  - and the **command message you just typed**.
 
 The **incoming Grizzly number / SMS responses are deliberately *not* purged on
 a new command** — they are still in use by whatever request is running, and a
 fresh `!grizzly` from another user must not wipe them. They are removed later,
 either by the per-message `message_ttl_seconds` timer or when you run
 `!grizzly stop`.
+
+> The live watch message is posted through a TTL-free send so it isn't deleted
+> while it's being edited every 5s. The moment the request finishes, the bot
+> hands the finished result to the normal 30s TTL so it self-deletes — and a
+> later command purges it too, whichever comes first.
 
 To disable the automatic TTL entirely, set `message_ttl_seconds: 0`.
 

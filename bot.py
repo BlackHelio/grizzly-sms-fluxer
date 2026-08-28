@@ -836,36 +836,52 @@ class GrizzlyBot:
         without editing a single call site.
 
         The original coroutine is kept and awaited so behaviour is identical;
-        we only add an ``asyncio.call_later`` scheduled deletion and swallow
-        the resulting ``NotFound`` once the message has gone.
+        we add a scheduled deletion task (sleep-then-await) and swallow the
+        resulting ``NotFound`` once the message has gone.
         """
         import fluxer.models.channel
         import fluxer.models.message
 
         ttl = self.config.message_ttl_seconds
-        if ttl <= 0:
+        self._ttl_enabled = ttl > 0
+        self._schedule_delete = None
+        if not self._ttl_enabled:
             return
         LOG.info("message expiry enabled: bot messages auto-delete after %.0fs", ttl)
 
         def _schedule_delete(msg, loop) -> None:
-            try:
-                msg_id = getattr(msg, "id", None)
-                if not msg_id:
+            """Delete ``msg`` after ``ttl`` seconds on the running loop.
+
+            ``fluxer``'s ``Message.delete`` is a coroutine, so it must be
+            awaited. A plain ``loop.call_later(ttl, msg.delete)`` would fire an
+            un-awaited coroutine and delete nothing — the exact reason the 30s
+            TTL silently never fired. Schedule a small task that sleeps then
+            awaits the delete.
+            """
+            async def _delayed_delete() -> None:
+                if msg is None:
                     return
-                # Already gone (deleted earlier / by the user): nothing to do.
-                # Scheduling a delete against a missing message would raise
-                # NotFound, so skip it.
-                loop.call_later(ttl, msg.delete)
-            except Exception:  # noqa: BLE001 — a failed schedule must never break a send
+                try:
+                    await asyncio.sleep(ttl)
+                    await msg.delete()
+                except Exception:  # noqa: BLE001 — already gone (purged by a
+                    pass            # command or the user); nothing left to delete
+                finally:
+                    with self._tracked_lock:
+                        self._tracked_messages.discard(msg)
+            try:
+                loop.create_task(_delayed_delete())
+            except RuntimeError:
                 pass
+
+        self._schedule_delete = _schedule_delete
 
         async def _sent_delete(original, *args, **kwargs):
             msg = await original(*args, **kwargs)
-            try:
+            with self._tracked_lock:
                 self._tracked_messages.add(msg)
-                _schedule_delete(msg, asyncio.get_event_loop())
-            except RuntimeError:
-                pass
+            if self._schedule_delete is not None:
+                self._schedule_delete(msg, asyncio.get_event_loop())
             return msg
 
         # Wrap Channel.send (covers fetch_channel().send / _get_channel().send).
@@ -1326,6 +1342,11 @@ class GrizzlyBot:
                 self._live_watches.discard(watch_msg)
                 if watch_msg is not None:
                     self._tracked_messages.add(watch_msg)
+            # The watch was posted through the raw (un-wrapped) send, so it never
+            # got a TTL. Schedule one now so a finished result also self-deletes
+            # after `message_ttl_seconds` even if no new command purges it.
+            if self._schedule_delete is not None:
+                self._schedule_delete(watch_msg, asyncio.get_event_loop())
             if not watch_task.done():
                 watch_task.cancel()
             try:
@@ -1463,7 +1484,10 @@ class GrizzlyBot:
         """Delete stale bot-posted responses and the triggering command.
 
         Deletes every *bot-posted* response currently in the channel — the
-        ephemeral replies plus the watch message once a request is done.
+        ephemeral replies plus the watch message once a request is done. Any
+        watch still live in `_live_watches` is a previous request's result that
+        has gone stale (a new command supersedes it), so it is cancelled and
+        removed here too — otherwise both the old and new watch stay on screen.
         Incoming messages (the actual Grizzly number/SMS responses, posted
         through the raw, un-TTL'd send) are **not** deleted here: only
         ``!g stop`` and the per-message TTL remove them, so a fresh command
@@ -1473,8 +1497,17 @@ class GrizzlyBot:
         with self._tracked_lock:
             tracked = list(self._tracked_messages)
             self._tracked_messages.clear()
+            live = list(self._live_watches)
+            self._live_watches.clear()
         for msg in tracked:
             await self._safe_delete(msg)
+        for watch in live:
+            with self._tracked_lock:
+                self._live_watches.discard(watch)
+            try:
+                await watch.delete()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 — already gone; nothing to do
+                pass
         # Delete the triggering command itself.
         try:
             await self._safe_delete(ctx)
