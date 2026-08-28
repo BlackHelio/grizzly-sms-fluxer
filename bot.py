@@ -823,6 +823,25 @@ class GrizzlyBot:
         self._live_watches: list[object] = []
         self._register(config.command_name)
 
+    # -- tracked/collection helpers ---------------------------------------
+    def _drop_tracked(self, message) -> None:
+        """Remove `message` from `_tracked_messages`, no-op if already purged.
+
+        `_purge_responses` clears `_tracked_messages` before deleting, so a
+        later `remove()` (from the TTL task or `_safe_delete`) would raise
+        `ValueError` on the empty list and abort its loop. This makes removal
+        safe regardless of ordering.
+        """
+        with self._tracked_lock:
+            if message in self._tracked_messages:
+                self._tracked_messages.remove(message)
+
+    def _drop_live_watch(self, watch_msg) -> None:
+        """Remove `watch_msg` from `_live_watches`, no-op if already purged."""
+        with self._tracked_lock:
+            if watch_msg in self._live_watches:
+                self._live_watches.remove(watch_msg)
+
     # -- message expiry ----------------------------------------------------
     def _patch_send_expiry(self) -> None:
         """Wrap the two fluxer send boundaries to auto-delete bot messages.
@@ -867,8 +886,7 @@ class GrizzlyBot:
                 except Exception:  # noqa: BLE001 — already gone (purged by a
                     pass            # command or the user); nothing left to delete
                 finally:
-                    with self._tracked_lock:
-                        self._tracked_messages.remove(msg)
+                    self._drop_tracked(msg)
             try:
                 loop.create_task(_delayed_delete())
             except RuntimeError:
@@ -1339,7 +1357,7 @@ class GrizzlyBot:
             # live set and hand it to `_tracked_messages` so the next command's
             # purge deletes the completed result.
             with self._tracked_lock:
-                self._live_watches.remove(watch_msg)
+                self._drop_live_watch(watch_msg)
                 if watch_msg is not None:
                     self._tracked_messages.append(watch_msg)
             # The watch was posted through the raw (un-wrapped) send, so it never
@@ -1478,7 +1496,7 @@ class GrizzlyBot:
         except Exception:  # noqa: BLE001 — never crash the loop on a delete
             LOG.warning("delete failed")
         with self._tracked_lock:
-            self._tracked_messages.remove(message)
+            self._drop_tracked(message)
 
     async def _purge_responses(self, ctx) -> None:
         """Delete stale bot-posted responses and the triggering command.
