@@ -2,55 +2,47 @@
 Grizzly SMS Fluxer Bot
 =======================
 
-A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/),
-the function/decorator-based successor to `discord.py`) that talks to the
-**[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone numbers,
-wait for (and relay) the verification SMS, query balance, list services /
-countries / prices, and top up via crypto.
+A [Fluxer](https://fluxer.app) bot (built on [`fluxer-py`](https://pypi.org/project/fluxer-py/))
+that talks to the **[Grizzly SMS](https://grizzlysms.com)** API: request virtual phone
+numbers, relay the verification SMS, query balance, list services/countries/prices,
+and top up via crypto.
 
 The PyPI package name is ``fluxer-py`` but the *import* name is ``fluxer``::
 
     import fluxer
     from fluxer import Bot, Intents
 
-This mirrors the reference Grizzly SMS stock bot
-(https://github.com/ErwannCharlier/GrizzlySmsBot) which polls the same endpoint,
-but swaps the ntfy webhook for a live Fluxer front-end and implements the whole
-Grizzly SMS activation API instead of just ``getNumber``.
+This is a reimplementation of the upstream
+(https://github.com/ErwannCharlier/GrizzlySmsBot): same Grizzly SMS activation
+API, but with a live Fluxer front-end instead of an ntfy webhook.
 
 API workflow
 ------------
 1. Connect to the Fluxer gateway via ``fluxer.Bot`` (async).
-2. Register ``!grizzly`` style commands on a text channel.
+2. Register ``!grizzly`` commands on a text channel.
 3. ``!grizzly <service> [<country>] [<max_price>]`` requests a number for the
-   **cheapest** country that serves the service and polls ``getNumber`` until
-   Grizzly returns a real phone number. ``<country>`` (a Grizzly numeric
-   country code) pins the country instead of picking the cheapest, and
-   ``<max_price>`` caps what you pay.
-4. Each active number is handled by its own background monitor thread: it
-   polls ``getStatusV2`` for a code/SMS, relays whatever Grizzly returns to the
-   channel, and **auto-cancels** the number if nothing arrives within
-   ``sms_timeout_seconds`` (default 300 s) so the balance is not wasted.
-5. After a number is acquired (or cancelled) the bot posts the account balance.
-6. If the balance is too low to cover the requested price cap, the bot tells
-   the user to top up (via ``!grizzly topup``).
+   **cheapest** serving country and polls ``getNumber`` until Grizzly returns a
+   real phone number. ``<country>`` (a Grizzly numeric code) pins the country,
+   and ``<max_price>`` caps what you pay.
+4. Each active number runs on its own monitor thread: polls ``getStatusV2`` for
+   a code/SMS, relays the result, and **auto-cancels** after
+   ``sms_timeout_seconds`` (default 300 s) so the balance isn't wasted.
+5. After acquisition (or cancel) the bot posts the account balance. If the
+   balance is below the price cap the user is told to top up via ``!grizzly topup``.
 
 Auth
 ----
-By default the bot accepts requests from **everyone** in the channel. To lock
-it down, put allowed account ids in ``authenticated_account_ids`` (a JSON list)
-in ``config.json`` — then only those ids may request numbers. An admin may add
-or remove allowed users at runtime with ``!grizzly auth add/remove/list``.
+By default the bot accepts requests from **everyone** in the channel. Set
+``authenticated_account_ids`` (a JSON list) in ``config.json`` to require an
+allowlist; admins manage it at runtime with ``!grizzly auth add/remove/list``.
 
 Thread pool
 -----------
-Acquisition is a blocking HTTP loop. Rather than block the event loop, each
-``acquire()`` runs the loop on an :class:`asyncio.to_thread` worker, and the
-bot caps the number of concurrent acquisitions at ``THREADS`` using an
-:class:`asyncio.Semaphore`. Each ``!grizzly <service>`` call takes a slot; idle
-slots are free, so you can concurrently fetch as many numbers as your thread
-limit allows. When a slot becomes free (request done or cancelled) a new one may
-start immediately.
+Acquisition is a blocking HTTP loop. Each ``acquire()`` runs the loop on an
+:class:`asyncio.to_thread` worker; a :class:`asyncio.Semaphore` caps concurrency
+at ``THREADS``. Each request takes a slot; idle slots are free so you can fetch
+as many numbers concurrently as your thread limit allows. A slot is released
+once the request completes or is cancelled.
 """
 
 from __future__ import annotations
@@ -144,8 +136,8 @@ def _classify_request(tokens: list[str]) -> tuple[str, Optional[str], Optional[s
 # mounted so config.json lands in /app beside bot.py (see docker-compose.yml).
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
-# Built-in defaults. Any key omitted from the config file falls back to this,
-# so a minimal config only needs the three required values.
+# Built-in defaults. Keys omitted from the config file fall back here, so a
+# minimal config only needs the three required values.
 DEFAULT_CONFIG = {
     "grizzly_api_key": "",
     "fluxer_token": "",
@@ -166,17 +158,15 @@ DEFAULT_CONFIG = {
     # `fluxer_api_base_url` is resolved through `.well-known/fluxer` to find the
     # `api`/`media`/`webapp` endpoints; leave `fluxer_media_base_url` empty to
     # inherit the resolved `media` endpoint.
-    # `admin_account_ids` is a JSON list of Fluxer user ids granted admin
-    # commands (`!grizzly admin ...` / `!grizzly auth ...`). `authenticated_account_ids`
-    # is a JSON list of ids allowed to use the bot; empty = everyone.
+    # `admin_account_ids` / `authenticated_account_ids` are JSON lists of Fluxer
+    # user ids for admin commands (`!grizzly admin`) and request access (empty =
+    # everyone). `confirmation_required` gates each request behind a reaction.
+    # `message_ttl_seconds` deletes bot-posted messages after N seconds (0 off).
     "fluxer_api_base_url": "",
     "fluxer_media_base_url": "",
     "admin_account_ids": [],
     "authenticated_account_ids": [],
-    # When true, `!grizzly <service>` posts a confirmation message asking the
-    # user to react before a number is requested (no confirm = always buy).
     "confirmation_required": False,
-    # Seconds after a bot-posted message is sent before it is deleted. 0 disables.
     "message_ttl_seconds": 30,
 }
 
@@ -193,7 +183,7 @@ def _resolve_fluxer_endpoints(bootstrap: str) -> dict:
     Fluxcord uses the same pattern: a base URL plus a
     ``.well-known/fluxer`` fetch returning the ``api`` / ``media`` (CDN) /
     ``webapp`` endpoints, so a deployment can point at a self-hosted Fluxer
-    without hard-coding every URL and still mirror the public defaults.
+    without hard-coding every URL.
     """
     bootstrap = bootstrap or "https://api.fluxer.app"
     defaults = {
@@ -679,11 +669,10 @@ class _WatchState:
     """Mutable state backing the live "requesting a number" watch message.
 
     The watch loop edits ONE message in place every
-    :data:`WATCH_EDIT_INTERVAL` seconds, reading this object to render the
-    current status: waiting for a number (``request`` phase), the code
-    (``code`` phase), or the final result (``done``). A countdown from the
-    total expected wait plus a cancel note keeps the user informed while the
-    blocking acquisition / monitor runs on worker threads.
+    :data:`WATCH_EDIT_INTERVAL` seconds, rendering the current status:
+    waiting for a number (``request`` phase), the code (``code`` phase), or
+    the final result (``done``). A countdown from the total expected wait
+    keeps the user informed while acquisition/monitor run on worker threads.
     """
 
     def __init__(self, service: str, country: str, request_price: float,
@@ -1199,13 +1188,12 @@ class GrizzlyBot:
             return
 
         # The slot is already held (acquired above). Both awaits below are the
-        # only *unguarded* ones between acquire() and the guaranteed release in
-        # the finally at line ~1316: if either raises (a transient gateway
-        # hiccup, rate limit, or a closed connection) the exception currently
-        # escapes this method WITHOUT releasing the slot, leaking it. Two leaks
-        # exhaust the worker pool and every future request blocks forever on
-        # acquire() — the "message deleted, no output" failure mode. Wrap this
-        # region so the slot is always released before the exception propagates.
+        # only *unguarded* ones between acquire() and the release in the finally
+        # at line ~1323: if either raises, the exception currently escapes this
+        # method WITHOUT releasing the slot, leaking it. Two leaks exhaust the
+        # worker pool and every future request blocks forever on acquire() —
+        # the "message deleted, no output" failure mode. Wrap this region so the
+        # slot is always released before the exception propagates.
         try:
             await ctx.send(
                 f"🔄 Requesting number for `{service}`"
