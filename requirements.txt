@@ -2,3 +2,7 @@
 # PyPI package "fluxer-py"; the import name is "fluxer".
 fluxer-py>=0.4.2
 requests>=2.31.0
+# Patch pip-layer CVEs (2026-10-12): CVE in urllib3/msgpack/setuptools
+urllib3>=2.8.0
+msgpack>=1.2.1
+setuptools>=78.1.1
